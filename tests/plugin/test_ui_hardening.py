@@ -902,3 +902,46 @@ def test_use_this_daemon_stops_the_local_one_off_the_gtk_thread(sam3_home, monke
     finally:
         _wait_idle(dlg)
         dlg.destroy()
+
+
+# -- Reinstall stops the daemon before it rebuilds the environment ----------- #
+def test_reinstall_stops_the_daemon_before_the_install_runs(sam3_home, monkeypatch):
+    """Windows keeps a running daemon's interpreter and DLLs locked, so a venv
+    rebuilt underneath it is left half-deleted."""
+    sd = _sd()
+    bs = sd.bootstrap
+    events = []
+
+    class Installer:
+        def __init__(self, plan, **kw):
+            self.plan = plan
+
+        def run(self):
+            events.append("install")
+            return types.SimpleNamespace(ok=True, cancelled=False, failed_step=None,
+                                         error=None)
+
+    monkeypatch.setattr(bs, "Installer", Installer)
+    monkeypatch.setattr(sd.launcher_mod, "read_runtime_info",
+                        lambda *a, **k: {"pid": 1, "port": 1, "token": "t"})
+    monkeypatch.setattr(sd.launcher_mod, "shutdown_daemon",
+                        lambda info, **k: events.append("stop daemon") or True)
+    monkeypatch.setattr(sd.launcher_mod, "delete_runtime_file", lambda *a, **k: None)
+    # The daemon's process lives until it is asked to stop, then lingers briefly.
+    exits = []
+    monkeypatch.setattr(sd.launcher_mod, "pid_alive", lambda pid: not (
+        "stop daemon" in events and (exits.append(1) or len(exits) > 3)))
+    dlg = sd.SetupDialog()
+    try:
+        _wait_idle(dlg, 10.0)
+        dlg._force_check.set_active(True)
+        _wait_idle(dlg, 10.0)
+        assert [s.key for s in dlg._plan.steps if s.key == "venv" and s.satisfied is None], \
+            "Reinstall does not rebuild the venv"
+        dlg._on_install_clicked(dlg._install_button)
+        assert _wait(lambda: "install" in events)
+        _wait_idle(dlg, 10.0)
+        assert events[:2] == ["stop daemon", "install"], events
+        assert len(exits) > 3, "the install did not wait for the daemon to exit"
+    finally:
+        dlg.destroy()

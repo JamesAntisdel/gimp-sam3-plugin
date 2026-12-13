@@ -146,9 +146,10 @@ point the daemon at a checkpoint you already have. The download cache lives unde
 can be inspected and cleared.
 
 A checkpoint already on disk is found, in this order, at `$SAM3_WEIGHTS_DIR`;
-at the directory the plug-in's Setup recorded in `<base>/weights.json`; and
-under `<base>/models/`. A directory counts only if it holds a `config.json`, and
-none of this ever touches the network.
+at the directory the plug-in's Setup recorded in `<base>/weights.json`; under
+`<base>/models/`; and in the Hugging Face hub caches. A directory counts only if
+it holds `config.json`, `processor_config.json`, the tokenizer and a
+`.safetensors` file, and none of this ever touches the network.
 
 ## License
 

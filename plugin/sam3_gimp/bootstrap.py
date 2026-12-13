@@ -2430,17 +2430,25 @@ def check_gated_access(
 
 
 #: What makes a directory a complete SAM 3 checkpoint -- the rule Setup and the
-#: daemon (``sam3gimpd.modelmgr``) share: every file in ``_WEIGHT_MARKERS``
-#: and at least one ``*.safetensors``, each resolving to a real file.
-#: ``os.path.isfile`` follows a snapshot's links into ``blobs/``, so a blob
-#: that never finished downloading does not count.
-_WEIGHT_MARKERS = ("config.json",)
+#: daemon (``sam3gimpd.modelmgr.CHECKPOINT_FILES``) share: one file of each
+#: group in ``_WEIGHT_MARKERS`` and at least one ``*.safetensors``, each
+#: resolving to a real file.  ``os.path.isfile`` follows a snapshot's links
+#: into ``blobs/``, so a blob that never finished downloading does not count.
+_WEIGHT_MARKERS = (("config.json",),
+                   ("processor_config.json", "preprocessor_config.json"),
+                   ("tokenizer.json", "tokenizer_config.json"))
 _WEIGHT_SUFFIXES = (".safetensors",)
+
+
+def _missing_markers(path: str) -> List[str]:
+    """The first name of each :data:`_WEIGHT_MARKERS` group ``path`` lacks."""
+    return [group[0] for group in _WEIGHT_MARKERS
+            if not any(os.path.isfile(os.path.join(path, name)) for name in group)]
 
 
 def _checkpoint_complete(path: str) -> bool:
     try:
-        if not all(os.path.isfile(os.path.join(path, m)) for m in _WEIGHT_MARKERS):
+        if _missing_markers(path):
             return False
         return any(name.endswith(_WEIGHT_SUFFIXES) and os.path.isfile(os.path.join(path, name))
                    for name in os.listdir(path))
@@ -2473,7 +2481,7 @@ def inspect_local_weights(path: str) -> Dict[str, Any]:
     result["files"] = entries
     weights = [e for e in entries
                if e.endswith(_WEIGHT_SUFFIXES) and os.path.isfile(os.path.join(path, e))]
-    has_config = all(os.path.isfile(os.path.join(path, m)) for m in _WEIGHT_MARKERS)
+    missing = _missing_markers(path)
     if not weights:
         # An original Meta checkpoint is a perfectly good thing to be holding;
         # it just needs converting first.  Say so, and let the caller offer it,
@@ -2492,14 +2500,14 @@ def inspect_local_weights(path: str) -> Dict[str, Any]:
         if any(e.endswith((".bin", ".pth")) for e in entries):
             result["message"] += " (.bin and .pth files are not loaded.)"
         return result
-    if not has_config:
+    if missing:
         result["message"] = (
-            "Found weights but no config.json -- point at the folder that contains "
-            "the whole checkpoint, not just the weight file."
+            "Found weights but no %s -- point at the folder that contains "
+            "the whole checkpoint, not just the weight file." % " or ".join(missing)
         )
         return result
     result["ok"] = True
-    result["message"] = "Found %d weight file(s) and a config.json." % len(weights)
+    result["message"] = "Found %d weight file(s) and the model's config files." % len(weights)
     return result
 
 

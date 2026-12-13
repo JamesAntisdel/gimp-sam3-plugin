@@ -1683,6 +1683,7 @@ class Sam3dHandler(BaseHTTPRequestHandler):
         super().setup()
         self._served = 0
         self._body_read = True
+        self._refused = False
         # A response goes out as two writes, head then body.  With Nagle's
         # algorithm on, the second waits for the peer to ACK the first, and a
         # keep-alive peer delays that ACK: 40 ms added to every request on a
@@ -1791,6 +1792,7 @@ class Sam3dHandler(BaseHTTPRequestHandler):
         path = unquote(split.path or "/")
         self._query = parse_qs(split.query or "")
         self._body_read = False
+        self._refused = False
         try:
             self._check_host()
             self._check_auth()
@@ -1824,6 +1826,7 @@ class Sam3dHandler(BaseHTTPRequestHandler):
                           self.client_address[0] if self.client_address else "?",
                           exc.code)
                 self.close_connection = True
+                self._refused = True
             if exc.code == ErrorCode.METHOD_NOT_ALLOWED:
                 extra["Allow"] = ", ".join(exc.detail.get("allow", []))
             self._send_error_envelope(exc, extra)
@@ -2003,14 +2006,15 @@ class Sam3dHandler(BaseHTTPRequestHandler):
         malformed, slow, or rejected before it was read) closes the
         connection after this response.
 
-        A connection that is closing anyway is never drained, so refused
-        strangers (401/403) trickling body bytes cannot hold connection
-        slots.
+        A refused stranger's body (401/403) is never drained, so strangers
+        trickling body bytes cannot hold connection slots.  Any other small
+        body is drained even when the connection is closing: closing a socket
+        with unread bytes sends a reset, which can cost the peer the response.
         """
         if self._body_read:
             return
         self._body_read = True
-        if self.close_connection:
+        if self._refused:
             return
         if self.headers.get("Transfer-Encoding"):
             self.close_connection = True

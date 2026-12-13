@@ -1046,3 +1046,48 @@ def test_runtime_json_records_the_address_actually_bound(serve, tmp_path):
     assert ipaddress.ip_address(info["host"]).is_loopback
     socket.create_connection((info["host"], info["port"]), timeout=2).close()
     assert info["port"] == server.port
+
+
+# --------------------------------------------------------------------------- #
+# a small unread body is read before a close, so the reply is not lost to a reset
+# --------------------------------------------------------------------------- #
+def _reply_then_socket_error(server, request_line, headers, body):
+    head = "".join("%s: %s\r\n" % item for item in dict(
+        {"Host": "127.0.0.1:%d" % server.port, "Authorization": "Bearer " + server.token,
+         "Content-Length": str(len(body))}, **headers).items())
+    sock = socket.create_connection(("127.0.0.1", server.port), timeout=10)
+    try:
+        sock.sendall(("%s\r\n%s\r\n" % (request_line, head)).encode("ascii") + body)
+        data, closed = _read_until_closed(sock, 5.0)
+        time.sleep(0.2)                        # a reset trails the reply
+        return data, closed, sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+    finally:
+        sock.close()
+
+
+_UNREAD = b"x" * (32 * 1024)                   # under DRAIN_LIMIT_BYTES
+
+linux_only = pytest.mark.skipif(sys.platform != "linux",
+                                reason="reads the reset from SO_ERROR as Linux reports it")
+
+
+@linux_only
+def test_a_client_that_asks_to_close_is_not_reset(serve):
+    """``urllib`` sends ``Connection: close`` with every request."""
+    server = serve()
+    data, closed, error = _reply_then_socket_error(
+        server, "POST /nope HTTP/1.1",
+        {"Connection": "close", "Content-Type": "application/json"}, _UNREAD)
+    assert data.startswith(b"HTTP/1.1 404") and b'"not_found"' in data
+    assert closed and error == 0, "the daemon reset the connection (errno %d)" % error
+
+
+@linux_only
+def test_an_upload_refused_before_its_body_is_read_is_not_reset(serve):
+    server = serve()
+    data, closed, error = _reply_then_socket_error(
+        server, "POST /images HTTP/1.1",
+        {"Content-Type": "application/octet-stream", "X-Width": "64", "X-Height": "64"},
+        _UNREAD)
+    assert data.startswith(b"HTTP/1.1 400") and b'"payload_size_mismatch"' in data
+    assert closed and error == 0, "the daemon reset the connection (errno %d)" % error

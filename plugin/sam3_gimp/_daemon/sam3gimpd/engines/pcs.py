@@ -510,6 +510,15 @@ class PcsEngine(BaseEngine):
         import torch  # noqa: PLC0415
 
         tensor = masks if isinstance(masks, torch.Tensor) else torch.as_tensor(masks)
+        # Rows are taken by instance below, so make it (N, H, W) first, from
+        # the shapes logits_to_canvas_masks accepts: (H, W), (N, 1, H, W) and
+        # (1, N, H, W).
+        if tensor.dim() == 2:
+            tensor = tensor[None]
+        elif tensor.dim() == 4 and tensor.shape[1] == 1:
+            tensor = tensor[:, 0]
+        elif tensor.dim() == 4 and tensor.shape[0] == 1:
+            tensor = tensor[0]
         n_kept = int(tensor.shape[0]) if tensor.dim() else 0
         state = {"soft": True}
 

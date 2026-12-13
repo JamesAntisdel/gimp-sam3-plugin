@@ -416,16 +416,25 @@ def configure_hf_env(environ: Optional[Dict[str, str]] = None) -> Dict[str, str]
     return applied
 
 
+#: A loadable checkpoint has one file of each group -- the model config, the
+#: processor config (``preprocessor_config.json`` in older layouts) and the
+#: tokenizer -- and at least one ``*.safetensors``.  A download that stopped
+#: after the weights is not one: loading it would fail on every request.
+CHECKPOINT_FILES = (("config.json",),
+                    ("processor_config.json", "preprocessor_config.json"),
+                    ("tokenizer.json", "tokenizer_config.json"))
+
+
 def _is_complete_checkpoint(path: str) -> bool:
-    """Does ``path`` hold a loadable checkpoint: a ``config.json`` and at least
-    one ``*.safetensors`` file, both real files?
+    """Does ``path`` hold a loadable checkpoint (:data:`CHECKPOINT_FILES`)?
 
     ``os.path.isfile`` follows the symlinks a hub snapshot is made of, so a
-    snapshot whose weights blob never finished downloading -- the link
-    dangles while the blob is still ``<sha>.incomplete`` -- does not count.
+    snapshot whose blob never finished downloading -- the link dangles while
+    the blob is still ``<sha>.incomplete`` -- does not count.
     """
     try:
-        if not os.path.isfile(os.path.join(path, "config.json")):
+        if not all(any(os.path.isfile(os.path.join(path, name)) for name in group)
+                   for group in CHECKPOINT_FILES):
             return False
         for name in os.listdir(path):
             if name.endswith(".safetensors") and os.path.isfile(os.path.join(path, name)):

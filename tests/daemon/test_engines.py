@@ -1262,6 +1262,8 @@ class TestModelManager:
         ckpt = tmp_path / "sam3-local"
         ckpt.mkdir()
         (ckpt / "config.json").write_text("{}")
+        (ckpt / "processor_config.json").write_text("{}")
+        (ckpt / "tokenizer.json").write_text("{}")
         (ckpt / "model.safetensors").write_bytes(b"\0")
         monkeypatch.setenv(modelmgr.ENV_WEIGHTS_DIR, str(ckpt))
         assert modelmgr.ENV_WEIGHTS_DIR == "SAM3_WEIGHTS_DIR"   # docs/DEVELOPING.md
@@ -1276,6 +1278,8 @@ class TestModelManager:
         ckpt = tmp_path / "sam3-converted"
         ckpt.mkdir()
         (ckpt / "config.json").write_text("{}")
+        (ckpt / "processor_config.json").write_text("{}")
+        (ckpt / "tokenizer.json").write_text("{}")
         (ckpt / "model.safetensors").write_bytes(b"\0")
         assert modelmgr.local_checkpoint() is None
         (no_weights / "weights.json").write_text(
@@ -1300,6 +1304,8 @@ class TestModelManager:
         snap = repo / "snapshots" / "abc"
         snap.mkdir(parents=True)
         (snap / "config.json").write_text("{}")
+        (snap / "processor_config.json").write_text("{}")
+        (snap / "tokenizer.json").write_text("{}")
         (snap / "model.safetensors").write_bytes(b"\0")
         assert modelmgr.weights_available() is True
         assert modelmgr.resolve_model_id() == str(snap)

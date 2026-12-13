@@ -137,6 +137,8 @@ def _checkpoint(path, *, config=True, safetensors=True, bin_weights=False):
     path.mkdir(parents=True, exist_ok=True)
     if config:
         (path / "config.json").write_text("{}")
+        (path / "processor_config.json").write_text("{}")
+        (path / "tokenizer.json").write_text("{}")
     if safetensors:
         (path / "model.safetensors").write_bytes(b"\0")
     if bin_weights:
@@ -153,6 +155,8 @@ def _snapshot(hub_root, rev="rev-a", *, complete=True, ref=True, mtime=None):
     else:
         snap.mkdir(parents=True, exist_ok=True)
         (snap / "config.json").write_text("{}")
+        (snap / "processor_config.json").write_text("{}")
+        (snap / "tokenizer.json").write_text("{}")
     if ref:
         (repo / "refs").mkdir(parents=True, exist_ok=True)
         (repo / "refs" / "main").write_text(rev)
@@ -241,6 +245,8 @@ class TestWeightsLocation:
         (repo / "blobs" / "sha.incomplete").write_bytes(b"x")
         os.symlink(repo / "blobs" / "cfg", snap / "config.json")
         os.symlink(repo / "blobs" / "sha", snap / "model.safetensors")   # dangling
+        for name in ("processor_config.json", "tokenizer.json"):
+            (snap / name).write_text("{}")
         (repo / "refs").mkdir()
         (repo / "refs" / "main").write_text("rev-a")
         assert modelmgr.weights_available() is False
@@ -306,6 +312,19 @@ class TestWeightsLocation:
         assert modelmgr.resolve_model_id() == str(new)
         (refs / "main").unlink()
         assert modelmgr.resolve_model_id() == str(new)
+
+    def test_a_snapshot_without_its_processor_files_is_not_weights(self, clean_env):
+        """A download that stopped after the weights: loading it would fail on
+        every request, so Setup must offer the download again."""
+        snap = _snapshot(clean_env.base / "hf" / "hub")
+        for name in ("processor_config.json", "tokenizer.json"):
+            (snap / name).unlink()
+        assert modelmgr.weights_available() is False
+        assert modelmgr.resolve_model_id() == modelmgr.DEFAULT_MODEL_ID
+        (snap / "processor_config.json").write_text("{}")
+        assert modelmgr.weights_available() is False, "the tokenizer is missing too"
+        (snap / "tokenizer_config.json").write_text("{}")
+        assert modelmgr.resolve_model_id() == str(snap)
 
     def test_a_local_checkpoint_needs_weights_and_still_wins(self, clean_env, monkeypatch):
         local = _checkpoint(clean_env.tmp / "local", safetensors=False)
@@ -904,3 +923,49 @@ class TestSelectedCudaDevice:
         info = mgr.describe()
         assert info["cuda_capability"] == [8, 6]
         assert info["cuda_device_name"] == "NVIDIA RTX A4000"
+
+
+# --------------------------------------------------------------------------- #
+# PCS accepts every mask shape the shared converters accept
+# --------------------------------------------------------------------------- #
+class _BatchAxisProcessor(TE._FakeSam3Processor):
+    """Post-processing that keeps the batch axis: masks shaped (1, N, H, W)."""
+
+    def post_process_instance_segmentation(self, *args, **kw):
+        results = super().post_process_instance_segmentation(*args, **kw)
+        for result in results:
+            result["masks"] = result["masks"][None]
+        return results
+
+
+class _SingleMaskProcessor(TE._FakeSam3Processor):
+    """Post-processing that returns one kept mask as (H, W)."""
+
+    def post_process_instance_segmentation(self, *args, **kw):
+        results = super().post_process_instance_segmentation(*args, **kw)
+        for result in results:
+            assert result["masks"].shape[0] == 1
+            result["masks"] = result["masks"][0]
+        return results
+
+
+class TestPcsMaskShapes:
+    def _run(self, fake_torch, image_data, processor, threshold):
+        engine, _loads, _models = _engine(fake_torch, pcs_processor=processor)
+        enc = engine.encode_image(image_data)
+        result = engine.prompt_text(enc, TextPrompt(request_id="r", text="cat",
+                                                    score_threshold=threshold,
+                                                    max_instances=64))
+        return [(i.score, i.bbox.to_list()) for i in result.instances]
+
+    def test_a_batch_axis_does_not_drop_instances(self, fake_torch, image_data):
+        plain = self._run(fake_torch, image_data, TE._FakeSam3Processor, 0.0)
+        batched = self._run(fake_torch, image_data, _BatchAxisProcessor, 0.0)
+        assert len(plain) > 1
+        assert [s for s, _ in batched] == [s for s, _ in plain]
+
+    def test_a_single_2d_mask_is_not_read_as_rows(self, fake_torch, image_data):
+        plain = self._run(fake_torch, image_data, TE._FakeSam3Processor, 0.9)
+        single = self._run(fake_torch, image_data, _SingleMaskProcessor, 0.9)
+        assert len(plain) == 1
+        assert [s for s, _ in single] == [s for s, _ in plain]

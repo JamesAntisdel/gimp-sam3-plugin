@@ -482,6 +482,8 @@ def _complete(folder: Path, *, config=True, weights=True, bin_only=False) -> Pat
     folder.mkdir(parents=True, exist_ok=True)
     if config:
         (folder / "config.json").write_text("{}")
+        (folder / "processor_config.json").write_text("{}")
+        (folder / "tokenizer.json").write_text("{}")
     if weights:
         (folder / "model.safetensors").write_bytes(b"x")
     if bin_only:
@@ -552,11 +554,19 @@ def _layout_config_only_local(base, home, extra):
     return None
 
 
+def _layout_weights_without_processor(base, home, extra):
+    snap = _snapshot(home / ".cache" / "huggingface" / "hub", "rev-a")
+    for name in ("processor_config.json", "tokenizer.json"):
+        (snap / name).unlink()
+    return None
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="builds snapshot symlinks")
 @pytest.mark.parametrize("layout", [
     _layout_nothing, _layout_default_user_cache, _layout_interrupted_download,
     _layout_hf_hub_cache_wins, _layout_project_hf_home, _layout_local_folder_wins,
     _layout_ref_points_at_incomplete, _layout_bin_only_local, _layout_config_only_local,
+    _layout_weights_without_processor,
 ], ids=lambda f: f.__name__[len("_layout_"):])
 def test_setup_and_the_daemon_find_the_same_weights(layout, monkeypatch, tmp_path):
     import bootstrap as bs  # noqa: PLC0415

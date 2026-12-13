@@ -630,6 +630,8 @@ class TestPaths:
         ckpt = tmp_path / "ckpt"
         ckpt.mkdir()
         (ckpt / "config.json").write_text("{}")
+        (ckpt / "processor_config.json").write_text("{}")
+        (ckpt / "tokenizer.json").write_text("{}")
         (ckpt / "model.safetensors").write_bytes(b"")
         bs.save_state(bs.InstallState(fingerprint="x"))
         bs.set_local_weights(str(ckpt))
@@ -1539,6 +1541,8 @@ class TestLocalWeights:
         d = tmp_path / "sam3"
         d.mkdir()
         (d / "config.json").write_text("{}")
+        (d / "processor_config.json").write_text("{}")
+        (d / "tokenizer.json").write_text("{}")
         (d / "model.safetensors").write_bytes(b"\x00" * 16)
         return d
 
@@ -1559,10 +1563,21 @@ class TestLocalWeights:
         r = bs.inspect_local_weights(str(d))
         assert not r["ok"] and "config.json" in r["message"]
 
+    def test_weights_without_the_processor_files_are_explained(self, tmp_path):
+        d = tmp_path / "partial"
+        d.mkdir()
+        (d / "config.json").write_text("{}")
+        (d / "model.safetensors").write_bytes(b"\x00")
+        r = bs.inspect_local_weights(str(d))
+        assert not r["ok"]
+        assert "processor_config.json" in r["message"] and "tokenizer.json" in r["message"]
+
     def test_config_without_weights_is_explained(self, tmp_path):
         d = tmp_path / "half2"
         d.mkdir()
         (d / "config.json").write_text("{}")
+        (d / "processor_config.json").write_text("{}")
+        (d / "tokenizer.json").write_text("{}")
         r = bs.inspect_local_weights(str(d))
         assert not r["ok"] and "weight file" in r["message"]
 
@@ -1600,6 +1615,8 @@ class TestLocalWeights:
 
         (revision / "model.safetensors").write_bytes(b"")
         (revision / "config.json").write_text("{}")
+        (revision / "processor_config.json").write_text("{}")
+        (revision / "tokenizer.json").write_text("{}")
         assert bs.weights_present()
 
 
@@ -2574,6 +2591,8 @@ class TestOriginalCheckpointConversion:
     def test_a_real_hf_folder_is_still_accepted(self, tmp_path):
         (tmp_path / "model.safetensors").write_bytes(b"")
         (tmp_path / "config.json").write_text("{}")
+        (tmp_path / "processor_config.json").write_text("{}")
+        (tmp_path / "tokenizer.json").write_text("{}")
         assert bs.inspect_local_weights(str(tmp_path))["ok"]
 
     def test_conversion_command_shape(self):
@@ -2959,7 +2978,8 @@ class TestWeightsPresenceIsNotJustADirectory:
 
     def test_a_real_checkpoint_counts(self, sam3_home, tmp_path, monkeypatch):
         self._hub(tmp_path, monkeypatch,
-                  {"model.safetensors": "", "config.json": "{}"})
+                  {"model.safetensors": "", "config.json": "{}",
+                   "processor_config.json": "{}", "tokenizer.json": "{}"})
         assert bs.weights_present()
 
     def test_any_revision_counts(self, sam3_home, tmp_path, monkeypatch):
@@ -2969,6 +2989,8 @@ class TestWeightsPresenceIsNotJustADirectory:
         (base / "new").mkdir(parents=True)
         (base / "new" / "model.safetensors").write_bytes(b"")
         (base / "new" / "config.json").write_text("{}")
+        (base / "new" / "processor_config.json").write_text("{}")
+        (base / "new" / "tokenizer.json").write_text("{}")
         monkeypatch.setenv("HF_HOME", str(tmp_path))
         assert bs.weights_present()
 
@@ -2977,6 +2999,8 @@ class TestWeightsPresenceIsNotJustADirectory:
         folder.mkdir()
         (folder / "model.safetensors").write_bytes(b"")
         (folder / "config.json").write_text("{}")
+        (folder / "processor_config.json").write_text("{}")
+        (folder / "tokenizer.json").write_text("{}")
         bs.set_local_weights(str(folder))
         assert bs.weights_present()
 

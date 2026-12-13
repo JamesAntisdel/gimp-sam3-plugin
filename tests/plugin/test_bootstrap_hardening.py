@@ -123,6 +123,8 @@ def _checkpoint(directory: Path, *, config=True, weights=("model.safetensors",))
     directory.mkdir(parents=True, exist_ok=True)
     if config:
         (directory / "config.json").write_text("{}")
+        (directory / "processor_config.json").write_text("{}")
+        (directory / "tokenizer.json").write_text("{}")
     for name in weights:
         (directory / name).write_bytes(b"\x00" * 8)
     return directory

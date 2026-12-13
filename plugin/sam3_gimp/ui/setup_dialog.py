@@ -39,6 +39,7 @@ import ipaddress
 import os
 import sys
 import threading
+import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -194,19 +195,27 @@ class _NoSpawnRunner:
         raise _WouldSpawn()
 
 
-def _restart_daemon_for_new_code() -> None:
+def _restart_daemon_for_new_code(wait: float = 0.0) -> None:
     """Stop a running daemon after its package was reinstalled.
 
     The launcher's handshake only checks the API major, so an old daemon keeps
     answering /hello -- and keeps its old code -- until it idles out.  Ending
     it here is what makes "Reinstall / update" actually take effect.
+
+    ``wait`` is how many seconds to wait for its process to exit.  An install
+    passes one: the daemon holds the venv's interpreter and torch's DLLs open,
+    and Windows will not replace or delete them under it.
     """
     if launcher_mod is None:
         return
     try:
         info = launcher_mod.read_runtime_info()
         if info:
-            launcher_mod.shutdown_daemon(info, grace_ms=0)
+            stopped = launcher_mod.shutdown_daemon(info, grace_ms=0)
+            deadline = time.monotonic() + wait
+            while (stopped and time.monotonic() < deadline
+                   and launcher_mod.pid_alive(info.get("pid"))):
+                time.sleep(0.1)
             launcher_mod.delete_runtime_file()
     except Exception:  # noqa: BLE001 -- best effort; the idle TTL is the backstop
         pass
@@ -1560,7 +1569,13 @@ class SetupDialog(Gtk.Dialog):
             cancel=cancel,
             state=state,
         )
-        self._worker.start(installer.run, self._on_install_done, cancel=cancel)
+
+        def run() -> Any:
+            # Before, not after: the install replaces files the daemon has open.
+            _restart_daemon_for_new_code(wait=15.0)
+            return installer.run()
+
+        self._worker.start(run, self._on_install_done, cancel=cancel)
 
     def _on_cancel_clicked(self, *_args: Any) -> None:
         self._worker.request_cancel()

@@ -225,9 +225,10 @@ commit and checks its SHA-256 before running it.
 
 **Already downloaded the weights another way?** Use the second exit at the bottom of the
 tab: point *Use this folder* at the directory containing the checkpoint. It is validated on
-the spot — it must hold at least one `.safetensors`/`.bin` file **and** a `config.json`
-(point it at the whole checkpoint folder, not at a single weight file). The daemon is then
-started with `SAM3_WEIGHTS_DIR` pointing there instead of downloading anything.
+the spot — it must hold a `.safetensors` weight file, `config.json`, `processor_config.json`
+and the tokenizer files (point it at the whole checkpoint folder, not at a single weight
+file). The daemon is then started with `SAM3_WEIGHTS_DIR` pointing there instead of
+downloading anything.
 
 ### Tab 3 — Doctor
 
