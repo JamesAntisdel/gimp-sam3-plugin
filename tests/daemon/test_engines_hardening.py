@@ -99,6 +99,7 @@ def clean_env(sam3_home, monkeypatch, tmp_path):
     home = tmp_path / "user-home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # expanduser on Windows
     return types.SimpleNamespace(base=sam3_home, home=home, tmp=tmp_path)
 
 

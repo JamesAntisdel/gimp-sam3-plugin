@@ -122,6 +122,7 @@ def no_weights(sam3_home, monkeypatch):
                 modelmgr.ENV_WEIGHTS_DIR):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HOME", str(sam3_home))
+    monkeypatch.setenv("USERPROFILE", str(sam3_home))  # expanduser on Windows
     return sam3_home
 
 

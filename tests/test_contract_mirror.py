@@ -570,6 +570,7 @@ def test_setup_and_the_daemon_find_the_same_weights(layout, monkeypatch, tmp_pat
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("SAM3_GIMP_HOME", str(base))
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # expanduser on Windows
     extra: dict = {}
     expected = layout(base, home, extra)
     for key, value in extra.items():
