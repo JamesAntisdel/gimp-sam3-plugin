@@ -1,9 +1,13 @@
-# sam3gimpd HTTP API — contract v1.1
+# sam3gimpd HTTP API — contract v1.2
 
 **Status:** frozen for API major version 1. Additive minor changes are allowed
 (new optional fields, new capability strings); anything that removes or
-re-types a field is a major bump. 1.1 added the `/hello` identity proof
-(`X-Sam3-Nonce` → `nonce_proof`, §2).
+re-types a field is a major bump. 1.1 added the `/hello` nonce proof
+(`X-Sam3-Nonce` → `nonce_proof`, §2). 1.2 added `identity_proof`, keyed by
+`runtime.json`'s `proof_key`, which is the proof a local client checks,
+because `nonce_proof` turned out to prove only that the token arrived (§2);
+it also exempted `GET /hello` and `POST /shutdown` from the `X-Sam3-Api`
+check and bounded prompt coordinates to their image (§5).
 
 This document is the **contract between the two halves of the project**. The
 GIMP plug-in (stdlib + `gi` only) and the `sam3gimpd` daemon (torch, lazily) are
@@ -57,10 +61,14 @@ authority on field names and types; mirror it.
   must begin its first request within **10 s**, and a keep-alive connection
   with no request for **120 s** is closed. Once a request has begun, its
   request line and headers must all arrive within **10 s** in total, and every
-  read and write has **15 s**. A request refused with `401` or `403` closes its
-  connection. A local process that opens connections and never speaks, or
-  speaks a byte at a time, therefore cannot hold a thread for as long as it
-  likes.
+  read and write has **15 s** (a response body goes out in pieces of at most
+  1 MiB, each with its own 15 s). A request refused with `401` or `403` closes
+  its connection without reading its body. A local process that opens
+  connections and never speaks, or speaks a byte at a time, therefore cannot
+  hold a thread for as long as it likes.
+* A request body that stops arriving for 15 s is answered `400 bad_request`
+  and the connection is closed. A response the client stops reading for 15 s
+  is abandoned and the connection closed; nothing else is written on it.
 * **Keep-alive** is supported and expected (`Connection: keep-alive`). The
   plug-in reuses one `http.client.HTTPConnection` per worker thread. Because the
   daemon closes idle connections, a client must retry a request **once** on a
@@ -70,9 +78,11 @@ authority on field names and types; mirror it.
   the binary payloads trivially sliceable and keep the plug-in simple.
 * **Request bodies must carry `Content-Length`.** Chunked request bodies are
   rejected with `400 bad_request`. A body the endpoint does not use (on a
-  `GET` or `DELETE`, or after an error) is read and discarded up to 64 KiB so
-  the connection stays usable; anything larger closes the connection after the
-  response (`Connection: close`).
+  `GET` or `DELETE`, or after an error) is read and discarded up to 64 KiB,
+  within 5 s in all, so the connection stays usable; anything larger or slower
+  closes the connection after the response (`Connection: close`). On a
+  connection that is closing anyway -- a `401` or `403`, or any other response
+  that carries `Connection: close` -- the body is not read at all.
 * Media types:
 
   | Purpose | `Content-Type` |
@@ -81,11 +91,12 @@ authority on field names and types; mirror it.
   | image upload (§7) | `application/octet-stream` |
   | binary result frame (§8) | `application/vnd.sam3.result+binary` |
 
-* Response headers present on **every** response:
+* Response headers present on **every** response, the HTTP layer's own
+  refusals included (§4):
 
   | Header | Value |
   |---|---|
-  | `X-Sam3-Api` | the API version, e.g. `1.1` |
+  | `X-Sam3-Api` | the API version, e.g. `1.2` |
   | `X-Sam3-Version` | the `sam3gimpd` package version, e.g. `0.1.1` |
 
 * All text is UTF-8. All JSON numbers are IEEE doubles; fields documented as
@@ -126,30 +137,50 @@ Authorization: Bearer <token>
   (§13): something knocking on the port cannot keep the daemon alive.
 * The token is a *capability*, not a secret to be logged: the daemon must never
   write it to `sam3gimpd.log`, and clients must never put it in a URL.
+* **Version exemptions.** `GET /hello` and `POST /shutdown` never check
+  `X-Sam3-Api`: a plug-in of another major must still be able to identify an
+  old daemon and retire it. Both still require the bearer token. Every other
+  endpoint answers an incompatible major with `400 version_mismatch`.
 
-**Identity proof (API 1.1).** `runtime.json` names a port and a token, but a
-file left behind by a daemon that has since died names a port anything may
-hold by now — including a process belonging to another local user, waiting for
-a client to hand it prompts and images. The token alone cannot tell the
-difference, because the client is the one sending it. So on `GET /hello` the
-client sends a fresh nonce:
+**Identity proof.** `runtime.json` names a port and a token, but a file left
+behind by a daemon that has since died names a port anything may hold by now —
+including a process belonging to another local user, waiting for a client to
+hand it prompts and images. The token alone cannot tell the difference,
+because the client is the one sending it. So on `GET /hello` the client sends
+a fresh nonce:
 
 ```
 X-Sam3-Nonce: <secrets.token_urlsafe(24)>        # [A-Za-z0-9_-], 16-128 chars
 ```
 
-and the daemon answers with a MAC under the token it minted, which no other
-process can compute:
+and the daemon answers with two MACs of it:
 
 ```
-nonce_proof = hex(HMAC-SHA256(key = token (UTF-8),
-                              msg = b"sam3gimpd-hello:" + nonce (ASCII)))
+identity_proof = hex(HMAC-SHA256(key = proof_key (UTF-8),
+                                 msg = b"sam3gimpd-identity:" + nonce (ASCII)))
+nonce_proof    = hex(HMAC-SHA256(key = token (UTF-8),
+                                 msg = b"sam3gimpd-hello:" + nonce (ASCII)))
 ```
 
-The client checks it with `hmac.compare_digest` and does not use a daemon whose
-`/hello` lacks the field or carries a wrong one. A missing or malformed header
-is not an error: the field is simply omitted. `/hello` still requires the
-bearer token, and only `/hello` answers a nonce.
+* **`identity_proof` is the one a local client checks.** `proof_key` is
+  generated at startup with `secrets.token_urlsafe(32)`, independently of the
+  token, and written to `runtime.json` in the same atomic `0600` write (§3.2).
+  It never travels: no request carries it, no response or header contains
+  it, and the daemon never logs it or reads it from a request. Only the daemon
+  that wrote the file -- and whoever can read the file, which is this user --
+  can compute the proof, so a correct one means the port belongs to the daemon
+  `runtime.json` names.
+* **`nonce_proof` proves only that the token arrived.** The client sends the
+  token in the very same request, so any process holding the port can compute
+  it. It is kept, unchanged, for remote clients (which have a token but no
+  `runtime.json`) and for older clients; it identifies nothing.
+
+The client checks with `hmac.compare_digest` and does not use a daemon whose
+`/hello` lacks `identity_proof` or carries a wrong one, while its
+`runtime.json` has a `proof_key`. A missing or malformed nonce header is not
+an error: both fields are simply omitted. `/hello` still requires the bearer
+token, and only `/hello` answers a nonce. `sam3gimpd doctor` applies the same
+check before it reports a daemon as reachable.
 
 ---
 
@@ -186,16 +217,22 @@ Exactly these five fields are **required** and frozen for API 1.x:
 | `started_at` | float | Unix epoch seconds, when the daemon began serving |
 
 Optional, documented, and safe to ignore: `api_version` (string), `host`
-(string, default `"127.0.0.1"`), `log_path` (string). **Readers must ignore
-unknown keys** rather than failing.
+(string, default `"127.0.0.1"`: the literal address the daemon bound, never a
+name -- `--host localhost` binds and records `127.0.0.1`, because a client
+dialling `localhost` may resolve `::1` first, a port another local user may
+hold), `log_path` (string), and `proof_key` (string, 43 URL-safe chars: the
+key of `/hello`'s `identity_proof`, §2 -- it exists only in this file, and a
+local client should check that proof whenever it is present). **Readers must
+ignore unknown keys** rather than failing.
 
 ```json
 {
-  "api_version": "1.1",
+  "api_version": "1.2",
   "host": "127.0.0.1",
   "log_path": "/home/you/.local/share/sam3-gimp/logs/sam3gimpd.log",
   "pid": 48211,
   "port": 41573,
+  "proof_key": "q8Rz3mK0vWb5Yt1Lx7Nc2Hd9Fs4Gj6Pa0Ue3Io8Ty5",
   "started_at": 1772395551.812,
   "token": "Vv3nQ2c9m8UuI1Nn0pS7bYy4LxKkD6ZzRrE5TtWq2Ab",
   "version": "0.1.1"
@@ -211,13 +248,17 @@ Writing rules (daemon side):
   `os.replace`. A client polling the file must never see a partial write. On
   Windows the replace fails while a reader has the file open; the daemon
   retries for up to half a second rather than leave the old port and token.
+* `token` and `proof_key` go into the file in the same atomic write; there is
+  never a file with one and not the other.
 * Mode `0600` on POSIX, in a `<base>` directory that is `0700` (the daemon
   creates its directories `0700`, tightens an existing `<base>` to it, and
   writes every file there -- logs included -- `0600`). On Windows the file is
   user-scoped by living under `%LOCALAPPDATA%`.
 * Written **after** the socket is listening, so its existence means "connectable".
-* Deleted on clean shutdown. A stale file after a crash is normal and the
-  handshake below is designed for it.
+* Deleted on clean shutdown -- if its `pid` still names this daemon; a file
+  another daemon has taken over, or whose `pid` is not a number, is left
+  alone. A stale file after a crash is normal and the handshake below is
+  designed for it.
 
 ### 3.3 Find-or-spawn algorithm (the client's exact behaviour)
 
@@ -236,6 +277,13 @@ Writing rules (daemon side):
     If the pid belongs to another user                              -> delete file, goto SPAWN.
       A daemon this user spawned always runs as this user; the port of one
       that does not is never contacted.
+    If the pid is verifiably not a sam3gimpd daemon of this user    -> delete file, goto SPAWN,
+      (a pid the OS reused for something else)                         without connecting.
+
+    runtime.json has no proof_key (written by a build older than   -> the daemon is outdated:
+      API 1.2), and the pid is a sam3gimpd of ours                     POST /shutdown (best effort),
+                                                                       delete, goto SPAWN.  It is
+                                                                       never sent an image.
 
 3.  GET http://127.0.0.1:{info.port}/hello       (0.0.0.0 / :: are dialled as loopback)
       Authorization: Bearer {info.token}
@@ -245,14 +293,23 @@ Writing rules (daemon side):
       would turn that refusal into a timeout.)
     No answer yet (a timeout connecting or reading), and the pid    -> wait and retry, up to the
       is verifiably a sam3gimpd of ours                                spawn timeout; never delete.
-    ConnectionRefused / 401 / not a daemon of ours                  -> delete file, goto SPAWN.
-    nonce_proof missing and api_version 1.0 (an older build)        -> POST /shutdown (best
-                                                                       effort), delete, goto SPAWN.
-    nonce_proof wrong, or missing from a 1.1+ daemon                -> never used, never shut
+    ConnectionRefused / 401                                         -> delete file, goto SPAWN.
+    400 version_mismatch (a daemon of another major that predates  -> step 4.
+      the /hello exemption)
+    Any other HTTP error, and the pid is a sam3gimpd of ours        -> wait and retry, as for no
+                                                                       answer; never delete.
+    identity_proof missing, or not HMAC(proof_key, nonce)           -> never used, never shut
                                                                        down or signalled (§2).
+    (/hello answers whatever X-Sam3-Api the client sends, so a client of another major
+    still gets this far.)
 
-4.  If hello.api_version major != client's API major               -> POST /shutdown (best effort),
-                                                                      delete file, goto SPAWN.
+    A remote daemon (configured by URL and token, no runtime.json) has no
+    proof_key: there the client checks nonce_proof, which proves only that the
+    token reached it.
+
+4.  If hello.api_version major != client's API major               -> POST /shutdown (best effort;
+                                                                      it too skips the X-Sam3-Api
+                                                                      check), delete file, goto SPAWN.
 
 5.  ACCEPTED. Cache (port, token) for the life of the plug-in process.
 
@@ -316,6 +373,14 @@ Every non-2xx response — from every endpoint, including auth failures and
 * `message` — one short human sentence. Never contains the token.
 * `detail` — always an object, possibly `{}`. Free-form, additive.
 
+That includes what the HTTP layer refuses before any endpoint sees the
+request: a malformed request line (`400`), a request line over 64 KiB
+(`414`), a header line over 64 KiB (`431`), an unsupported HTTP version
+(`505`) — all `code: "bad_request"` — and a method the daemon has no handler
+for, such as `TRACE` (`501`, `code: "method_not_allowed"`). These keep the
+HTTP status the server chose, put it in `detail.status`, carry the `X-Sam3-*`
+headers, and close the connection.
+
 **A failed *job* is not an HTTP error.** `GET /jobs/{id}` returns `200` with
 `"state": "failed"` and the same `{code, message, detail}` object under
 `"error"`. Non-2xx means the *request* failed; the job envelope means the
@@ -323,12 +388,12 @@ Every non-2xx response — from every endpoint, including auth failures and
 
 | `code` | HTTP | When |
 |---|---|---|
-| `bad_request` | 400 | malformed request the other codes do not cover, including any non-finite number |
-| `invalid_json` | 400 | body is not valid JSON, or not a JSON object |
+| `bad_request` | 400 | malformed request the other codes do not cover, including any non-finite number, a prompt coordinate off its image (§5), and a request body that stops arriving for 15 s |
+| `invalid_json` | 400 | body is not valid JSON (nesting too deep to parse included), or not a JSON object |
 | `missing_header` | 400 | a required header (`X-Width`, `X-Height`, `Content-Length`) is absent |
 | `bad_dimensions` | 400 | width/height not integers, or outside `[16, 1008]` |
 | `payload_size_mismatch` | 400 | body length ≠ `width * height * 3` |
-| `version_mismatch` | 400 | client sent `X-Sam3-Api` with an incompatible major |
+| `version_mismatch` | 400 | client sent `X-Sam3-Api` with an incompatible major (every endpoint but `GET /hello` and `POST /shutdown`, §2) |
 | `unauthorized` | 401 | missing/wrong bearer token |
 | `forbidden_host` | 403 | `Host` header is not loopback |
 | `not_found` | 404 | unknown path |
@@ -363,6 +428,15 @@ Rules:
 * **Every coordinate a client sends** — points, boxes — is in
   **uploaded-image** space, as a float, y down. Clients never compute canvas
   coordinates for input; the daemon converts.
+* **Prompt coordinates stay on their image.** The image covers
+  `[0, width] × [0, height]` of the upload the prompt names. A point may lie
+  at most **1 px** outside it -- rounding slack for a client scaling
+  original-image coordinates down -- and is clamped onto the edge; one further
+  out is `400 bad_request`. A box (the PVS `box`, or a PCS exemplar box) is
+  clipped to the image; one that does not overlap it is `400 bad_request`, and
+  a PVS box under 1 px on a side once clipped is too. The engine therefore
+  never sees a coordinate larger than the image (`1e39` is finite as a double
+  but infinite in float32, as is anything past 65504 in float16).
 * **Every coordinate a client receives** — instance bboxes — is in
   **model-canvas** space, as an integer, y down, half-open `[x0, x1) × [y0, y1)`.
 * The daemon reports the exact affine transform between them:
@@ -430,7 +504,7 @@ X-Sam3-Nonce: 3k5Jq0bW1xYf9ZrN2c8HdTg4uVpLm6Ae      (optional; §2)
 
 ```json
 {
-  "api_version": "1.1",
+  "api_version": "1.2",
   "sam3d_version": "0.1.1",
   "build": "5e1f0a9c",
   "engine_mode": "stub",
@@ -451,7 +525,8 @@ X-Sam3-Nonce: 3k5Jq0bW1xYf9ZrN2c8HdTg4uVpLm6Ae      (optional; §2)
     "max_instances": 256,
     "max_long_poll_seconds": 30.0
   },
-  "nonce_proof": "9b0c3f…64 hex digits…e21d"
+  "nonce_proof": "9b0c3f…64 hex digits…e21d",
+  "identity_proof": "4d7a21…64 hex digits…08f3"
 }
 ```
 
@@ -460,7 +535,8 @@ X-Sam3-Nonce: 3k5Jq0bW1xYf9ZrN2c8HdTg4uVpLm6Ae      (optional; §2)
 | `api_version` | string | `"MAJOR.MINOR"`. The **only** compatibility check clients perform: majors must be equal. |
 | `sam3d_version` | string | package version |
 | `build` | string | eight hex digits hashing the daemon's own `.py` files (`sam3gimpd.build_hash()`), taken when the daemon started. Optional and additive; a client that ships a copy of the package can tell a stale daemon from a current one without waiting for a version bump. |
-| `nonce_proof` | string | 64 lowercase hex digits, present only when the request carried a well-formed `X-Sam3-Nonce`: `HMAC-SHA256(token, "sam3gimpd-hello:" + nonce)` (§2). |
+| `identity_proof` | string | 64 lowercase hex digits, present only when the request carried a well-formed `X-Sam3-Nonce`: `HMAC-SHA256(proof_key, "sam3gimpd-identity:" + nonce)`, keyed by `runtime.json`'s `proof_key` (§2). The proof a local client checks. |
+| `nonce_proof` | string | 64 lowercase hex digits, present only when the request carried a well-formed `X-Sam3-Nonce`: `HMAC-SHA256(token, "sam3gimpd-hello:" + nonce)` (§2). Proves only that the token arrived; kept for remote and older clients. |
 | `engine_mode` | string | `"stub"` or `"torch"` |
 | `device` | string | `"stub"`, `"cpu"`, `"cuda"`, `"cuda:0"`, `"mps"` -- or `"auto"` on a torch daemon whose first prompt has not yet probed torch (answering `/hello` never imports it), unless `--device` named one |
 | `dtype` | string | `"float32"`, `"bfloat16"`, `"float16"`, `"none"` -- or `"auto"`, as for `device` |
@@ -471,8 +547,9 @@ X-Sam3-Nonce: 3k5Jq0bW1xYf9ZrN2c8HdTg4uVpLm6Ae      (optional; §2)
 | `pid`, `started_at`, `uptime_s` | int/float/float | lifecycle |
 | `limits` | object | mirrors §15 so a client can adapt without a version bump |
 
-A client may send `X-Sam3-Api: 1.1`; a major mismatch is answered with
-`400 version_mismatch` instead of the body above.
+A client may send `X-Sam3-Api: 1.2`, but `/hello` never checks it: whatever
+major the client speaks, it gets the body above and compares `api_version`
+itself (§2, §3.3 step 4).
 
 ---
 
@@ -578,7 +655,7 @@ Content-Type: application/json
 | `text` | string | **yes** | — | 1–512 chars. SAM 3 wants a *simple noun phrase* (`"red car"`), not a relational description (`"the car on the left"`). The daemon does not rewrite it. |
 | `score_threshold` | float | no | `0.02` | `[0.0, 1.0]`. Deliberately low: the client filters locally with a slider, so a round trip per slider tick is unnecessary. This value is a **hard ceiling** on what that slider can reveal -- anything below it is dropped here and never reaches the client -- so it sits well under any sensible user-facing default. |
 | `max_instances` | int | no | `64` | `[1, 256]`; the daemon keeps the highest-scoring N and sets `truncated: true` in the result header if it dropped any. |
-| `boxes` | array | no | `[]` | Exemplar boxes in **uploaded-image** coordinates, `[x0, y0, x1, y1]` finite floats, half-open, `x1 > x0`, `y1 > y0`. `label` is the integer `1` (positive, the default) or `0` (negative); anything else is `400 bad_request`. Requires the `exemplar_boxes` capability; otherwise ignored and reported in `result.prompt.ignored` as `"boxes"`. A negative box is used only when the processor accepts box labels -- sent unlabelled it would be read as positive and select exactly what was excluded -- and is otherwise dropped and reported as `"boxes:label=0"`. The capability is confirmed on the first text prompt, so `/hello` may drop it after that if the processor takes no boxes. |
+| `boxes` | array | no | `[]` | Exemplar boxes in **uploaded-image** coordinates, `[x0, y0, x1, y1]` finite floats, half-open, `x1 > x0`, `y1 > y0`, clipped to the image (one that misses it is `400 bad_request`, §5). `label` is the integer `1` (positive, the default) or `0` (negative); anything else is `400 bad_request`. Requires the `exemplar_boxes` capability; otherwise ignored and reported in `result.prompt.ignored` as `"boxes"`. A negative box is used only when the processor accepts box labels -- sent unlabelled it would be read as positive and select exactly what was excluded -- and is otherwise dropped and reported as `"boxes:label=0"`. The capability is confirmed on the first text prompt, so `/hello` may drop it after that if the processor takes no boxes. |
 
 **`202` response**
 
@@ -619,8 +696,8 @@ Points and/or a box → one instance, optionally with alternative candidates.
 | Field | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `request_id` | string | **yes** | — | as above |
-| `points` | array | no | `[]` | `{x, y, label}` in **uploaded-image** coordinates, finite. `label`: `1` include (the default), `0` exclude. Max 64. |
-| `box` | `[x0,y0,x1,y1]` | no | `null` | uploaded-image finite floats, half-open, at least 1 px on each side (`x1 - x0 >= 1`, `y1 - y0 >= 1`); a smaller box is degenerate and `400 bad_request` |
+| `points` | array | no | `[]` | `{x, y, label}` in **uploaded-image** coordinates, finite, on the image give or take 1 px (§5). `label`: `1` include (the default), `0` exclude. Max 64. |
+| `box` | `[x0,y0,x1,y1]` | no | `null` | uploaded-image finite floats, half-open, clipped to the image (§5), and then at least 1 px on each side (`x1 - x0 >= 1`, `y1 - y0 >= 1`); a smaller box is degenerate and `400 bad_request` |
 | `multimask` | bool | no | `true` | when `true` the model's alternative candidates are returned, best first |
 | `max_instances` | int | no | `3` | `[1, 8]` |
 
@@ -737,12 +814,12 @@ way, and uploading the same pixels again makes a fresh entry. Unknown id →
 
 ### 6.7 `GET /status`
 
-A superset of `/hello` (less `nonce_proof`), for the Doctor panel. Also cheap
+A superset of `/hello` (less `nonce_proof` and `identity_proof`), for the Doctor panel. Also cheap
 and model-free, and like `/hello` it never waits on a model load.
 
 ```json
 {
-  "api_version": "1.1",
+  "api_version": "1.2",
   "sam3d_version": "0.1.1",
   "build": "5e1f0a9c",
   "engine_mode": "stub",
@@ -803,7 +880,8 @@ figures when it has them: on CUDA `vram_total` and `vram_free` are numbers, and
 ```
 
 `grace_ms` is optional, a finite number clamped to `[0, 10000]`, default `500`.
-An empty body is legal.
+An empty body is legal. Like `/hello`, `/shutdown` never checks `X-Sam3-Api`,
+so a client of any major can retire an old daemon -- with the token (§2).
 
 **`202` response**
 
@@ -918,7 +996,7 @@ Why, restated from `DESIGN.md` §4 because it drives client design:
 
 ```json
 {
-  "api_version": "1.1",
+  "api_version": "1.2",
   "job_id": "j-000002-77c1",
   "request_id": "r-000007",
   "image_id": "5b1d3d3fd6a34c2f8f8d3c9a41b7e0d2",
@@ -1018,7 +1096,9 @@ dy0 = iy0 * v               dy1 = iy1 * v
 ```
 
 **Step 3 — snap to integers.** Round each edge independently, *then* derive the
-size, so that adjacent instances tile without gaps:
+size, so that adjacent instances tile without gaps.  Here `round(v)` means
+`floor(v + 0.5)`: an exact half always goes up (`2.5 → 3`, `3.5 → 4`), never to
+the nearest even integer as Python's built-in `round()` does:
 
 ```
 X0 = round(dx0)   X1 = round(dx1)   DW = max(1, X1 - X0)
@@ -1129,20 +1209,22 @@ A 3000×2000 photo; the user types "yellow school bus". Tokens abbreviated.
 
 ```
 $ cat "$XDG_DATA_HOME/sam3-gimp/runtime.json"
-{"api_version":"1.1","host":"127.0.0.1","pid":48211,"port":41573,
- "started_at":1772395551.812,"token":"Vv3n…2Ab","version":"0.1.1"}
+{"api_version":"1.2","host":"127.0.0.1","pid":48211,"port":41573,
+ "proof_key":"q8Rz…Ty5","started_at":1772395551.812,"token":"Vv3n…2Ab",
+ "version":"0.1.1"}
 
 $ curl -s -H "Authorization: Bearer Vv3n…2Ab" \
        -H "X-Sam3-Nonce: 3k5Jq0bW1xYf9ZrN2c8HdTg4uVpLm6Ae" http://127.0.0.1:41573/hello
-{"api_version":"1.1","sam3d_version":"0.1.1","engine_mode":"stub","device":"cpu",
+{"api_version":"1.2","sam3d_version":"0.1.1","engine_mode":"stub","device":"cpu",
  "dtype":"float32","capabilities":["pcs","pvs"],"torch_available":false,
  "weights_available":false,"model_canvas":{"width":1008,"height":1008},
  "pid":48211,"started_at":1772395551.812,"uptime_s":93.4,"limits":{…},
- "nonce_proof":"9b0c3f…e21d","build":"5e1f0a9c"}
+ "nonce_proof":"9b0c3f…e21d","identity_proof":"4d7a21…08f3","build":"5e1f0a9c"}
 ```
 
-`nonce_proof` matches the HMAC the client computes for its nonce, and `1`
-major matches `1` major → accepted.
+`identity_proof` matches the HMAC the client computes for its nonce under
+`proof_key` -- a key the request never carried -- and `1` major matches `1`
+major → accepted.
 
 ### 12.2 Upload
 
@@ -1315,9 +1397,13 @@ sam3gimpd serve [--host 127.0.0.1] [--port 0] [--stub]
 
 Other subcommands: `sam3gimpd doctor` prints a JSON report -- always JSON;
 there is no `--json` flag -- of versions, device, dtype, paths and weights,
-with the running daemon's `/status` under `daemon` if one answers (`--no-daemon`
-skips that). `sam3gimpd download` fetches the gated checkpoint given an HF
-token.
+with the running daemon's `/status` under `daemon` if one answers and proves
+its identity (`identity_proof`, §2; a daemon that cannot is reported with
+`reachable: false` and the reason, never as healthy; `--no-daemon` skips all
+of that). `sam3gimpd download` fetches the gated checkpoint given an HF token
+in `HF_TOKEN` or, with `--token-stdin`, on standard input. `--token` still
+works but warns: a command line is readable by other users and kept in shell
+history.
 
 **Logging.** The daemon logs to `<base>/logs/sam3gimpd.log` (`0600`), rotated
 at 5 MB with three old copies kept. Rotation copies the file aside and truncates
@@ -1387,7 +1473,8 @@ Every protocol test in `tests/daemon/` runs against the stub.
 | concurrent connections | 32 | closed on accept, no response |
 | connection idle | 10 s before the first request, 120 s between requests | closed |
 | request head | request line + headers within 10 s in total | closed |
-| request I/O | 15 s per read or write once a request has begun | closed |
+| request I/O | 15 s per read or write once a request has begun; a response body is written in pieces of at most 1 MiB, each with its own 15 s | a stalled body is `400 bad_request`; closed |
+| unused request body | read and discarded up to 64 KiB within 5 s in all; never on a connection already closing (`401`, `403`) | closed |
 
 The protocol numbers appear in `sam3gimpd.types.Limits` and in `/hello`'s
 `limits` object. `types.Limits` is the source of truth; keep the other two in
@@ -1424,5 +1511,8 @@ a client may build on them without defensive code:
 10. **The plug-in imports only the standard library and `gi`.** It mirrors
     `sam3gimpd/types.py` by hand; it never imports it.
 11. **From 1.1, `/hello` answers a well-formed `X-Sam3-Nonce` with
-    `nonce_proof`** (§2), and a client never uses a daemon that cannot prove it
-    holds the token.
+    `nonce_proof`** (§2), and from 1.2 with `identity_proof` too, keyed by
+    `runtime.json`'s `proof_key`, which never travels. A local client never
+    uses a daemon that cannot answer with that `identity_proof`, and treats
+    a `runtime.json` with no `proof_key` as an outdated daemon to replace;
+    `nonce_proof` proves only that the token arrived.

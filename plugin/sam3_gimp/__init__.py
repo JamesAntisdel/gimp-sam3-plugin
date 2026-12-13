@@ -27,7 +27,7 @@ __version__ = "0.1.0"
 #: Major.minor of the HTTP contract in ``_daemon/API.md`` that this plug-in
 #: speaks.  The launcher compares only the MAJOR component against the
 #: daemon's ``api_version``.
-API_VERSION = "1.0"
+API_VERSION = "1.2"
 
 # --------------------------------------------------------------------------- #
 # PDB procedure names

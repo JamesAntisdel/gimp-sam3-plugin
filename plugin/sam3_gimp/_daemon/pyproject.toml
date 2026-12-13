@@ -65,17 +65,17 @@ dependencies = []
 # variant), and the SAM 3 conversion script imports it -- so on 5.0.0 the
 # converter dies with "cannot import name 'Sam3ImageProcessor'".
 [project.optional-dependencies]
-# NVIDIA / CUDA 12.8 wheels.  torch is not on PyPI for cu128.  The installer does
+# NVIDIA / CUDA 13.0 wheels (driver 580 or newer).  The installer does
 # not use this extra; it installs torch in a step of its own, confined to the
 # PyTorch index, then the daemon by path with [runtime] from PyPI only:
-#   uv pip install --python <py> --index-url https://download.pytorch.org/whl/cu128 torch==2.9.0 torchvision==0.24.0
+#   uv pip install --python <py> --index-url https://download.pytorch.org/whl/cu130 torch==2.13.0 torchvision==0.28.0
 #   uv pip install --python <py> "<path>/_daemon[runtime]"
 # (A single command with --extra-index-url would let the resolver take any
 # requirement from either index -- the opening for a dependency-confusion
 # attack.)
 cuda = [
-  "torch==2.9.0",
-  "torchvision==0.24.0",
+  "torch==2.13.0",
+  "torchvision==0.28.0",
   "transformers==5.16.1",
   "regex>=2023.0.0",
   "safetensors>=0.4.5",
@@ -84,14 +84,14 @@ cuda = [
   "pillow>=10.0",
 ]
 
-# AMD ROCm 6.4 wheels, Linux x86_64 only (PyTorch publishes no ROCm wheels for
+# AMD ROCm 7.1 wheels, Linux x86_64 only (PyTorch publishes no ROCm wheels for
 # Windows or macOS).  To torch a ROCm device *is* "cuda", so the daemon's device
 # policy needs no separate branch; only the torch step's index differs, as for
 # [cuda] above:
-#   uv pip install --python <py> --index-url https://download.pytorch.org/whl/rocm6.4 torch==2.9.0 torchvision==0.24.0
+#   uv pip install --python <py> --index-url https://download.pytorch.org/whl/rocm7.1 torch==2.13.0 torchvision==0.28.0
 rocm = [
-  "torch==2.9.0",
-  "torchvision==0.24.0",
+  "torch==2.13.0",
+  "torchvision==0.28.0",
   "transformers==5.16.1",
   "regex>=2023.0.0",
   "safetensors>=0.4.5",
@@ -102,10 +102,10 @@ rocm = [
 
 # CPU-only wheels (P1, and useful for correctness testing on a laptop), as for
 # [cuda] above:
-#   uv pip install --python <py> --index-url https://download.pytorch.org/whl/cpu torch==2.9.0 torchvision==0.24.0
+#   uv pip install --python <py> --index-url https://download.pytorch.org/whl/cpu torch==2.13.0 torchvision==0.28.0
 cpu = [
-  "torch==2.9.0",
-  "torchvision==0.24.0",
+  "torch==2.13.0",
+  "torchvision==0.28.0",
   "transformers==5.16.1",
   "regex>=2023.0.0",
   "safetensors>=0.4.5",
@@ -116,9 +116,10 @@ cpu = [
 
 # Apple Silicon (MPS) uses the default PyPI wheels, so its torch step installs
 # from PyPI; the second step is the same [runtime] install as everywhere else.
+# torch 2.13's macOS wheels need macOS 14 or newer.
 mps = [
-  "torch==2.9.0",
-  "torchvision==0.24.0",
+  "torch==2.13.0",
+  "torchvision==0.28.0",
   "transformers==5.16.1",
   "regex>=2023.0.0",
   "safetensors>=0.4.5",

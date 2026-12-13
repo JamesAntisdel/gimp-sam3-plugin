@@ -412,11 +412,13 @@ def test_hello_reports_the_engine_and_the_limits(client):
 
 
 def test_an_incompatible_client_api_major_is_rejected(client):
-    status, body = client.json("GET", "/hello", headers={"X-Sam3-Api": "2.0"})
+    # /hello and /shutdown are exempt (a plug-in of another major must still
+    # identify and retire an old daemon); every other endpoint checks.
+    status, body = client.json("GET", "/status", headers={"X-Sam3-Api": "2.0"})
     assert status == 400
     assert body["error"]["code"] == ErrorCode.VERSION_MISMATCH
     # A matching major with a different minor is fine: minors are additive.
-    assert client.json("GET", "/hello", headers={"X-Sam3-Api": "1.7"})[0] == 200
+    assert client.json("GET", "/status", headers={"X-Sam3-Api": "1.7"})[0] == 200
 
 
 def test_hello_carries_a_source_build_hash(client):
@@ -1704,7 +1706,7 @@ def _expected_proof(token, nonce):
 def test_hello_proves_it_holds_the_token(client):
     """A stale runtime.json names a port that anything may hold by now; only
     the process that minted the token can answer a fresh nonce with it."""
-    assert API_VERSION == "1.1"
+    assert API_VERSION == "1.2"
     for _ in range(2):
         nonce = secrets.token_urlsafe(24)
         status, body = client.json("GET", "/hello", headers={"X-Sam3-Nonce": nonce})

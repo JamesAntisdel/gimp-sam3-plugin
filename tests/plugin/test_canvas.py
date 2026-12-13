@@ -860,9 +860,12 @@ class TestWidgetInteraction:
         assert widget.remove_last_point() is False
         assert len(changes) == 4
 
-    def test_clicking_an_instance_unticks_it(self, widget, gdk):
+    def test_clicking_an_instance_toggles_its_tick(self, widget, gdk):
         """A left click changes the *tick* -- the flag the dialog's checkbox
-        shows and Apply uses -- not a private highlight the list never saw."""
+        shows and Apply uses -- not a private highlight the list never saw.
+        It acts on what is shown under the pointer, and where nothing ticked
+        is left there it ticks an unticked instance again: a click includes
+        as well as excludes."""
         widget.set_result_frame(two_disc_frame())
         seen = []
         widget.connect("instance-visibility-changed", lambda _w, i, v: seen.append((i, v)))
@@ -876,7 +879,12 @@ class TestWidgetInteraction:
         # The small disc is hidden now, so the same spot hits the big one.
         click(gdk, widget, wx, wy)
         assert widget.get_instance(0).visible is False
-        assert seen == [(1, False), (0, False)]
+        # Nothing ticked is left under the pointer: the click re-ticks the
+        # smallest instance there.
+        click(gdk, widget, wx, wy)
+        assert widget.get_instance(1).visible is True
+        assert widget.get_instance(0).visible is False
+        assert seen == [(1, False), (0, False), (1, True)]
         assert toggles == [], "clicks do not touch the highlight flag any more"
         assert widget.selected_instance_ids() == []
 

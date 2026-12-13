@@ -46,7 +46,8 @@ plug-in is run under a real GIMP:
     ``get_selected_layers``, ``insert_layer``, ``insert_channel``,
     ``get_selection``, ``duplicate``, ``flatten``, ``scale``, ``delete``.
     -- ``flatten()`` is assumed to return the resulting ``Gimp.Layer``; the code
-    falls back to ``get_layers()[0]`` if it returns ``None``/``True``.
+    falls back to ``get_layers()[0]`` if it returns ``True``, and treats
+    ``None`` (GIMP refused, e.g. nothing visible) as an error.
 3.  ``Gimp.Layer.new_from_visible(image, dest_image, name)`` -- the cheap
     projection grab.  If it is missing or its signature differs, the code falls
     back to ``image.duplicate()`` + ``flatten()``, which is strictly more
@@ -623,6 +624,11 @@ def _projection_work_image(image, width: int, height: int):
 def _layer_work_image(image, drawable, width: int, height: int):
     """A fresh single-layer image holding ``drawable`` at its image-space offsets.
 
+    The copy is a duplicate, so it arrives with the layer's own visibility,
+    opacity and mode; it is made visible, opaque and NORMAL so the flatten
+    yields the layer's pixels -- not pink for a red layer at 30 %, and not a
+    refusal to flatten a hidden one.
+
     Deleted again if anything fails before it is handed back.
     """
     work = Gimp.Image.new(width, height, Gimp.ImageBaseType.RGB)
@@ -631,6 +637,9 @@ def _layer_work_image(image, drawable, width: int, height: int):
         work.insert_layer(copy, None, 0)
         offset_x, offset_y = drawable_offsets(drawable)
         copy.set_offsets(offset_x, offset_y)
+        copy.set_visible(True)
+        copy.set_opacity(100.0)
+        copy.set_mode(Gimp.LayerMode.NORMAL)
     except BaseException:
         work.delete()
         raise
@@ -698,6 +707,12 @@ def read_upload_pixels(
             work = _layer_work_image(image, drawable, source_width, source_height)
 
         flattened = work.flatten()
+        if flattened is None:
+            # GIMP refuses to flatten an image with no visible layer and
+            # libgimp answers NULL.  The layer left behind is unflattened and
+            # not at the origin, so reading it would misplace the upload.
+            raise BridgeError("GIMP could not flatten the pixels to upload "
+                              "(nothing in them is visible)")
         layer = flattened if hasattr(flattened, "get_buffer") else _sole_layer(work)
 
         if (upload_w, upload_h) != (source_width, source_height):

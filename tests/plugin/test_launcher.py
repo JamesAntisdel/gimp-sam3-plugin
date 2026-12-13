@@ -143,6 +143,7 @@ def main():
         token=token,
         stage_delay=0.01,
         prove_identity=not os.environ.get("FAKE_DAEMON_NO_PROOF"),
+        proof_key=secrets.token_urlsafe(32),
     )
 
     if os.environ.get("FAKE_DAEMON_NEVER_PUBLISH"):
@@ -157,6 +158,8 @@ def main():
             "version": "0.0.0-fake", "started_at": time.time(),
             "api_version": server.api_version, "host": opts["host"],
             "log_path": os.path.join(os.environ["SAM3_GIMP_HOME"], "logs", "sam3gimpd.log")}
+    if server.prove_identity:
+        info["proof_key"] = server.proof_key
     os.makedirs(os.path.dirname(runtime_path) or ".", exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(runtime_path) or ".")
     with os.fdopen(fd, "w") as fh:
@@ -515,7 +518,7 @@ def test_spawn_uses_posix_session_detachment(sam3_home, monkeypatch):
     assert "creationflags" not in kwargs
     assert kwargs["close_fds"] is True
     assert kwargs["stderr"] is subprocess.STDOUT
-    assert kwargs["stdout"].name == L.server_log()
+    assert kwargs["stdout"].name == L.stdio_log()
     assert kwargs["cwd"] == L.base_dir()
     assert kwargs["env"][L.ENV_HOME] == L.base_dir()
 
@@ -532,7 +535,8 @@ def test_spawn_uses_windows_detached_flags(sam3_home, monkeypatch):
     assert "start_new_session" not in kwargs
     assert kwargs["close_fds"] is True
     # stdio must go to a log file: a detached process has no console to inherit.
-    assert kwargs["stdout"].name == L.server_log()
+    # Its own file: the daemon's log handler writes sam3gimpd.log itself.
+    assert kwargs["stdout"].name == L.stdio_log()
     assert kwargs["stderr"] is subprocess.STDOUT
     assert kwargs["stdin"].name == os.devnull
 
@@ -570,17 +574,19 @@ def test_find_accepts_a_running_daemon_without_spawning(sam3_home, monkeypatch):
     """Steps 1-5: a healthy runtime.json short-circuits the whole spawn path."""
     d = T.FakeDaemon()
     try:
-        Path(L.runtime_file()).write_text(json.dumps(d.runtime_info()))
-        monkeypatch.setattr(
-            L, "spawn_daemon",
-            lambda *a, **k: pytest.fail("must not spawn when a daemon is healthy"),
-        )
-        result = L.find_or_spawn()
-        assert result.spawned is False
-        assert result.port == d.port
-        assert result.hello.engine_mode == "stub"
-        assert result.client.hello().api_version == C.API_VERSION
-        result.close()
+        with _pseudo_daemon() as proc:
+            time.sleep(0.1)
+            Path(L.runtime_file()).write_text(json.dumps(d.runtime_info(pid=proc.pid)))
+            monkeypatch.setattr(
+                L, "spawn_daemon",
+                lambda *a, **k: pytest.fail("must not spawn when a daemon is healthy"),
+            )
+            result = L.find_or_spawn()
+            assert result.spawned is False
+            assert result.port == d.port
+            assert result.hello.engine_mode == "stub"
+            assert result.client.hello().api_version == C.API_VERSION
+            result.close()
     finally:
         d.close()
 
@@ -613,16 +619,20 @@ def test_unreachable_port_is_treated_as_stale(sam3_home, monkeypatch, auth_token
 
 
 def test_incompatible_major_is_shut_down_and_replaced(sam3_home, monkeypatch):
-    """Step 4: POST /shutdown, delete the file, respawn."""
+    """Step 4: POST /shutdown, delete the file, respawn.  The daemon checks
+    X-Sam3-Api everywhere except /hello and /shutdown, which is what lets a
+    plug-in of another major find out, and ask it to go."""
     d = T.FakeDaemon(api_version="2.0")
     try:
-        Path(L.runtime_file()).write_text(json.dumps(d.runtime_info()))
-        monkeypatch.setattr(L, "spawn_daemon", lambda *a, **k: 1)
-        monkeypatch.setattr(L, "_wait_for_runtime", lambda *a, **k: False)
-        with pytest.raises(L.DaemonStartTimeout):
-            L.find_or_spawn(command=["/bin/true"], timeout=0.1)
-        assert d.shutting_down is True, "the old daemon must be asked to exit"
-        assert not os.path.exists(L.runtime_file())
+        with _pseudo_daemon() as proc:
+            time.sleep(0.1)
+            Path(L.runtime_file()).write_text(json.dumps(d.runtime_info(pid=proc.pid)))
+            monkeypatch.setattr(L, "spawn_daemon", lambda *a, **k: 1)
+            monkeypatch.setattr(L, "_wait_for_runtime", lambda *a, **k: False)
+            with pytest.raises(L.DaemonStartTimeout):
+                L.find_or_spawn(command=["/bin/true"], timeout=0.1)
+            assert d.shutting_down is True, "the old daemon must be asked to exit"
+            assert not os.path.exists(L.runtime_file())
     finally:
         d.close()
 
@@ -630,9 +640,11 @@ def test_incompatible_major_is_shut_down_and_replaced(sam3_home, monkeypatch):
 def test_incompatible_major_without_spawn_raises(sam3_home):
     d = T.FakeDaemon(api_version="2.0")
     try:
-        Path(L.runtime_file()).write_text(json.dumps(d.runtime_info()))
-        with pytest.raises(L.IncompatibleDaemon):
-            L.find_or_spawn(spawn=False)
+        with _pseudo_daemon() as proc:
+            time.sleep(0.1)
+            Path(L.runtime_file()).write_text(json.dumps(d.runtime_info(pid=proc.pid)))
+            with pytest.raises(L.IncompatibleDaemon):
+                L.find_or_spawn(spawn=False)
     finally:
         d.close()
 
@@ -1572,13 +1584,15 @@ def test_delete_runtime_file_compares_before_it_deletes(sam3_home, auth_token):
 def test_launch_result_repr_hides_the_token(sam3_home):
     d = T.FakeDaemon(token="s3cr3t-" + "x" * 36)
     try:
-        Path(L.runtime_file()).write_text(json.dumps(d.runtime_info()))
-        result = L.find_or_spawn(spawn=False)
-        try:
-            assert d.token not in repr(result)
-            assert all(d.token not in n for n in result.notes)
-        finally:
-            result.close()
+        with _pseudo_daemon() as proc:
+            time.sleep(0.1)
+            Path(L.runtime_file()).write_text(json.dumps(d.runtime_info(pid=proc.pid)))
+            result = L.find_or_spawn(spawn=False)
+            try:
+                assert d.token not in repr(result)
+                assert all(d.token not in n for n in result.notes)
+            finally:
+                result.close()
     finally:
         d.close()
 
@@ -1606,13 +1620,16 @@ def test_a_spawn_waits_the_cold_start_budget_by_default(sam3_home, monkeypatch):
 def test_an_unspecified_bind_address_is_reached_on_loopback(sam3_home, recorded):
     d = T.FakeDaemon()
     try:
-        Path(L.runtime_file()).write_text(json.dumps(d.runtime_info(host=recorded)))
-        result = L.find_or_spawn(spawn=False)
-        try:
-            assert result.client.host == "127.0.0.1"
-            assert result.port == d.port
-        finally:
-            result.close()
+        with _pseudo_daemon() as proc:
+            time.sleep(0.1)
+            Path(L.runtime_file()).write_text(
+                json.dumps(d.runtime_info(pid=proc.pid, host=recorded)))
+            result = L.find_or_spawn(spawn=False)
+            try:
+                assert result.client.host == "127.0.0.1"
+                assert result.port == d.port
+            finally:
+                result.close()
     finally:
         d.close()
 
@@ -1714,7 +1731,9 @@ def test_another_users_pid_is_stale_and_its_port_is_never_contacted(sam3_home):
 def test_an_impostor_on_the_port_is_never_sent_an_image(sam3_home):
     """A stale runtime.json whose pid is some other live process of ours, and
     something else listening on the port: refused, file cleared, nothing
-    signalled."""
+    signalled -- and, the pid not being a daemon, its port is never even
+    contacted (the request would carry the token).  An impostor that can
+    answer the nonce proof is in test_client_hardening.py."""
     srv = T.RawServer(T.unproven_hello)
     try:
         with _sleeper() as proc:
@@ -1723,7 +1742,7 @@ def test_an_impostor_on_the_port_is_never_sent_an_image(sam3_home):
             with pytest.raises(C.DaemonUnavailable):
                 L.find_or_spawn(spawn=False)
             assert proc.poll() is None
-        assert [r[0] for r in srv.requests] == ["GET"]
+        assert srv.requests == []
         assert not os.path.exists(L.runtime_file())
     finally:
         srv.close()

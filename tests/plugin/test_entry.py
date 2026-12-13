@@ -443,7 +443,7 @@ def test_thresholds_match_the_http_contract(entry_constants):
             < entry_constants["DEFAULT_SCORE_THRESHOLD"])
     # API.md 15 / DESIGN 1: never upload more than the model canvas.
     assert entry_constants["MAX_UPLOAD_SIDE"] == 1008
-    assert entry_constants["API_VERSION"] == "1.0"
+    assert entry_constants["API_VERSION"] == "1.2"
 
 
 # =========================================================================== #

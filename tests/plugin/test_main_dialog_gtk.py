@@ -109,6 +109,11 @@ class _FakeClient:
                 "connection refused at http://127.0.0.1:1 -- the daemon is not listening"
             )
 
+    def claim_request_id(self, image_id, request_id):
+        # The dialog claims each prompt's request id on the GTK thread and
+        # calls run_text / run_points with claim=False.
+        pass
+
     def hello(self, check=True, timeout=None):
         self._check("hello")
         return self.hello_answer or _Hello()

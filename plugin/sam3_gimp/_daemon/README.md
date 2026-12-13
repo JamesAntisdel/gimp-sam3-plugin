@@ -27,10 +27,10 @@ torchvision, from the PyTorch index only; then the daemon from this directory
 with its `[runtime]` extra (transformers and friends), from PyPI only:
 
 ```console
-$ pip install torch==2.9.0 torchvision==0.24.0 --index-url https://download.pytorch.org/whl/cu128    # NVIDIA
-$ pip install torch==2.9.0 torchvision==0.24.0 --index-url https://download.pytorch.org/whl/rocm6.4  # AMD, Linux x86_64
-$ pip install torch==2.9.0 torchvision==0.24.0 --index-url https://download.pytorch.org/whl/cpu      # CPU only
-$ pip install torch==2.9.0 torchvision==0.24.0                                                        # Apple Silicon: PyPI wheels
+$ pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cu130    # NVIDIA, driver 580+
+$ pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/rocm7.1  # AMD, Linux x86_64
+$ pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cpu      # CPU only
+$ pip install torch==2.13.0 torchvision==0.28.0                                                        # Apple Silicon (macOS 14+): PyPI wheels
 $ pip install '.[runtime]'
 ```
 
@@ -40,7 +40,7 @@ attack gets in; two commands with one index each leave no such choice. The
 plug-in's Setup dialog runs the same two steps with `uv`:
 
 ```console
-$ uv pip install --python <py> --index-url https://download.pytorch.org/whl/cu128 torch==2.9.0 torchvision==0.24.0
+$ uv pip install --python <py> --index-url https://download.pytorch.org/whl/cu130 torch==2.13.0 torchvision==0.28.0
 $ uv pip install --python <py> "<path>/_daemon[runtime]"
 ```
 
@@ -57,7 +57,17 @@ work on a laptop with no GPU.
 ```console
 $ sam3gimpd serve --stub                 # a fake engine; no torch is ever imported
 $ sam3gimpd doctor                       # device, dtype, weights, paths, live daemon
-$ sam3gimpd download --token hf_...      # fetch the gated facebook/sam3 checkpoint
+$ sam3gimpd download                     # fetch the gated facebook/sam3 checkpoint
+```
+
+`download` takes your Hugging Face token from `HF_TOKEN` in the environment,
+or from standard input with `--token-stdin`. Keep it off the command line:
+`--token` still works, but a command line is readable by every user on the
+machine in the process list and stays in your shell history. In bash:
+
+```console
+$ read -rs HF_TOKEN && export HF_TOKEN   # paste the token; it is neither echoed nor kept
+$ sam3gimpd download
 ```
 
 `--stub` is a **product feature, not a test fixture**: it returns deterministic,
@@ -66,7 +76,7 @@ built and exercised end to end on a machine with no GPU and no weights. Every
 protocol test in this repository runs against it.
 
 The daemon binds `127.0.0.1` on an ephemeral port and publishes
-`{port, token, pid, version, started_at}` in `runtime.json` under the
+`{port, token, pid, version, started_at}`, plus a `proof_key`, in `runtime.json` under the
 platform data directory (`$XDG_DATA_HOME/sam3-gimp` on Linux, `0700`; the file
 itself is `0600`). It is single-instance via a lockfile, exits when its
 `--parent-pid` disappears, and exits after 30 idle minutes to free VRAM.
@@ -79,9 +89,11 @@ $ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:$PORT/hello
 ```
 
 Every request needs that token, and a client should also send an
-`X-Sam3-Nonce` on `/hello` and check the `nonce_proof` it gets back: it is how a
-client knows the port still belongs to the daemon that wrote `runtime.json`
-(`API.md` §2).
+`X-Sam3-Nonce` on `/hello` and check the `identity_proof` it gets back, an HMAC
+under `runtime.json`'s `proof_key`: that key never travels, so the proof is how
+a client knows the port still belongs to the daemon that wrote `runtime.json`.
+(`nonce_proof`, keyed by the token the client itself sends, proves only that
+the token arrived; `API.md` §2.)
 
 ## A GPU on another machine
 
@@ -129,8 +141,8 @@ keyed by a hash of the pixels.
 ## Weights
 
 We ship none. `facebook/sam3` is **gated**: accept Meta's terms on the model page,
-then `sam3gimpd download --token ...`, or point the daemon at a checkpoint you
-already have. The download cache lives under the data directory's `hf/` so it
+then run `sam3gimpd download` with your token in `HF_TOKEN` (see *Run it*), or
+point the daemon at a checkpoint you already have. The download cache lives under the data directory's `hf/` so it
 can be inspected and cleared.
 
 A checkpoint already on disk is found, in this order, at `$SAM3_WEIGHTS_DIR`;

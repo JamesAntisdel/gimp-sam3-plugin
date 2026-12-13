@@ -118,7 +118,7 @@ def no_torch(monkeypatch):
 @pytest.fixture
 def no_weights(sam3_home, monkeypatch):
     """No checkpoint anywhere the manager looks."""
-    for var in ("HF_HOME", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE",
+    for var in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE",
                 modelmgr.ENV_WEIGHTS_DIR):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HOME", str(sam3_home))
@@ -1261,6 +1261,7 @@ class TestModelManager:
         ckpt = tmp_path / "sam3-local"
         ckpt.mkdir()
         (ckpt / "config.json").write_text("{}")
+        (ckpt / "model.safetensors").write_bytes(b"\0")
         monkeypatch.setenv(modelmgr.ENV_WEIGHTS_DIR, str(ckpt))
         assert modelmgr.ENV_WEIGHTS_DIR == "SAM3_WEIGHTS_DIR"   # docs/DEVELOPING.md
         assert modelmgr.local_checkpoint() == str(ckpt)
@@ -1274,6 +1275,7 @@ class TestModelManager:
         ckpt = tmp_path / "sam3-converted"
         ckpt.mkdir()
         (ckpt / "config.json").write_text("{}")
+        (ckpt / "model.safetensors").write_bytes(b"\0")
         assert modelmgr.local_checkpoint() is None
         (no_weights / "weights.json").write_text(
             '{"local_path": "%s", "source": "local"}' % ckpt.as_posix())
@@ -1285,12 +1287,21 @@ class TestModelManager:
         monkeypatch.setenv(modelmgr.ENV_WEIGHTS_DIR, str(tmp_path))
         assert modelmgr.local_checkpoint() is None
 
-    def test_an_hf_cache_directory_counts_as_weights(self, no_weights, monkeypatch):
-        cache = no_weights / "hf" / "hub" / "models--facebook--sam3"
-        cache.mkdir(parents=True)
-        (cache / "refs").write_text("x")
+    def test_an_hf_cache_snapshot_counts_as_weights(self, no_weights, monkeypatch):
+        """A complete snapshot does, and is what gets loaded -- by path.  A
+        repo directory with nothing loadable in it (an interrupted download)
+        does not."""
+        repo = no_weights / "hf" / "hub" / "models--facebook--sam3"
+        (repo / "refs").mkdir(parents=True)
+        (repo / "refs" / "main").write_text("abc")
         monkeypatch.setenv("HF_HOME", str(no_weights / "hf"))
+        assert modelmgr.weights_available() is False
+        snap = repo / "snapshots" / "abc"
+        snap.mkdir(parents=True)
+        (snap / "config.json").write_text("{}")
+        (snap / "model.safetensors").write_bytes(b"\0")
         assert modelmgr.weights_available() is True
+        assert modelmgr.resolve_model_id() == str(snap)
 
 
 class TestDevicePolicy:

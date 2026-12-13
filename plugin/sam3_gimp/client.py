@@ -22,9 +22,12 @@ What lives here
     threads, and a thread that exits leaves no socket behind.
 
 ``Sam3Client.hello``
-    Sends a fresh nonce and checks the daemon's HMAC over it: a process that
-    merely squats on the port recorded in a stale ``runtime.json`` cannot
-    answer, so it is never handed an image (:class:`DaemonIdentityError`).
+    Sends a fresh nonce and checks the daemon's HMAC over it, keyed by
+    ``runtime.json``'s ``proof_key`` -- a secret that never travels on the
+    wire (by the token, for a remote daemon known only by URL and token): a
+    process that merely squats on the port recorded in a stale
+    ``runtime.json`` cannot answer, so it is never handed an image
+    (:class:`DaemonIdentityError`).
 
 ``Dispatcher`` / ``Sam3Client.submit``
     The worker-thread API.  **The GTK main loop must never block on HTTP**
@@ -46,7 +49,9 @@ The client owns a monotonic request-id counter and remembers the **latest**
 request id issued per ``image_id``.  Any result whose ``request_id`` is not the
 latest is **discarded** -- ``wait_for_job`` returns ``None`` rather than handing
 stale masks to the canvas.  That single rule is what makes typing a new prompt
-mid-inference feel instant.
+mid-inference feel instant.  A caller that allocates its own ids on one thread
+and prompts on others claims each with ``claim_request_id`` as it allocates
+it, then prompts with ``claim=False``.
 
 Coordinate spaces (``API.md`` §5)
 ---------------------------------
@@ -88,6 +93,8 @@ __all__ = [
     "NONCE_HEADER",
     "NONCE_PROOF_KEY",
     "NONCE_PROOF_PREFIX",
+    "IDENTITY_PROOF_KEY",
+    "IDENTITY_PROOF_PREFIX",
     "MAX_JSON_RESPONSE_BYTES",
     "MAX_RESULT_HEADER_BYTES",
     "MAX_RESULT_FRAME_BYTES",
@@ -126,6 +133,7 @@ __all__ = [
     "api_major",
     "versions_compatible",
     "nonce_proof",
+    "identity_proof",
     "parse_result_frame",
     "place_instance",
     "default_runtime_file",
@@ -144,7 +152,7 @@ __all__ = [
 #: Version of the HTTP contract this client implements.  Only the MAJOR
 #: component participates in the compatibility check (``API.md`` §6.1).
 #: 1.1 added the ``/hello`` identity proof below.
-API_VERSION = "1.1"
+API_VERSION = "1.2"
 
 #: ``GET /hello`` request header carrying a fresh random nonce.
 NONCE_HEADER = "X-Sam3-Nonce"
@@ -153,6 +161,12 @@ NONCE_PROOF_KEY = "nonce_proof"
 #: Domain-separation prefix of the proof, so the HMAC cannot be replayed as
 #: anything else keyed by the same token.
 NONCE_PROOF_PREFIX = b"sam3gimpd-hello:"
+#: ``/hello`` response field holding the daemon's identity proof: the same
+#: nonce, keyed by ``runtime.json``'s ``proof_key`` -- a secret that, unlike
+#: the token, never travels on the wire.
+IDENTITY_PROOF_KEY = "identity_proof"
+#: Domain-separation prefix of the identity proof.
+IDENTITY_PROOF_PREFIX = b"sam3gimpd-identity:"
 
 RESULT_MAGIC = b"SAM3RES\x00"
 RESULT_PREFIX_SIZE = 12  # len(magic) + uint32 header length
@@ -183,6 +197,13 @@ DEFAULT_SCORE_THRESHOLD = 0.02
 #: model load, one CPU inference stage, or a place in the queue behind
 #: another client's slow job.
 DEFAULT_STALL_TIMEOUT = 600.0
+
+#: A long-poll that returns this much before its ``wait`` with nothing
+#: changed was not held by the server; the next poll waits
+#: ``_EARLY_POLL_PAUSE`` seconds first, so such a peer is not polled in a
+#: tight loop.
+_EARLY_POLL_SLACK = 0.05
+_EARLY_POLL_PAUSE = 0.2
 
 _U32 = struct.Struct("<I")
 
@@ -293,7 +314,8 @@ class DaemonIdentityError(DaemonUnavailable):
     """Something answered ``GET /hello`` but could not prove it holds the token.
 
     ``API.md`` §6.1: the daemon answers the client's nonce with an HMAC keyed
-    by the bearer token.  A process that merely listens on the port a stale
+    by ``runtime.json``'s ``proof_key`` (by the bearer token, for a remote
+    daemon).  A process that merely listens on the port a stale
     ``runtime.json`` names -- another user's server, or anything that took the
     port after the daemon died -- cannot, and neither can a daemon that
     predates API 1.1.  Either way it must not be sent an image.
@@ -680,7 +702,7 @@ class ImageAccepted:
                 canvas_from_image=CanvasTransform.from_dict(d["canvas_from_image"]),
                 raw=d,
             )
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ProtocolError("malformed POST /images response: %s" % (exc,))
 
 
@@ -744,25 +766,28 @@ class JobStatus:
             return None if v is None else float(v)
 
         qp = d.get("queue_position")
-        return cls(
-            job_id=str(d["job_id"]),
-            state=str(d["state"]),
-            engine=str(d.get("engine", "")),
-            image_id=str(d.get("image_id", "") or ""),
-            request_id=str(d.get("request_id", "") or ""),
-            progress=float(d.get("progress", 0.0) or 0.0),
-            stage=str(d.get("stage", "") or ""),
-            created_at=float(d.get("created_at", 0.0) or 0.0),
-            started_at=_optfloat("started_at"),
-            finished_at=_optfloat("finished_at"),
-            elapsed_ms=float(d.get("elapsed_ms", 0.0) or 0.0),
-            queue_position=None if qp is None else int(qp),
-            superseded_by=d.get("superseded_by"),
-            masks_available=bool(d.get("masks_available", False)),
-            error=d.get("error"),
-            result=d.get("result"),
-            raw=d,
-        )
+        try:
+            return cls(
+                job_id=str(d["job_id"]),
+                state=str(d["state"]),
+                engine=str(d.get("engine", "")),
+                image_id=str(d.get("image_id", "") or ""),
+                request_id=str(d.get("request_id", "") or ""),
+                progress=float(d.get("progress", 0.0) or 0.0),
+                stage=str(d.get("stage", "") or ""),
+                created_at=float(d.get("created_at", 0.0) or 0.0),
+                started_at=_optfloat("started_at"),
+                finished_at=_optfloat("finished_at"),
+                elapsed_ms=float(d.get("elapsed_ms", 0.0) or 0.0),
+                queue_position=None if qp is None else int(qp),
+                superseded_by=d.get("superseded_by"),
+                masks_available=bool(d.get("masks_available", False)),
+                error=d.get("error"),
+                result=d.get("result"),
+                raw=d,
+            )
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ProtocolError("malformed JobStatus: %s" % (exc,))
 
     @property
     def is_terminal(self) -> bool:
@@ -900,6 +925,19 @@ def nonce_proof(token: str, nonce: str) -> str:
                     hashlib.sha256).hexdigest()
 
 
+def identity_proof(proof_key: str, nonce: str) -> str:
+    """The ``identity_proof`` a genuine daemon returns from ``GET /hello``.
+
+    ``HMAC-SHA256(key=proof_key, msg=b"sam3gimpd-identity:" + nonce)``, hex.
+    The nonce proof is keyed by the bearer token, which the same request
+    carries -- so whatever answers can compute it.  ``proof_key`` is only ever
+    in ``runtime.json``: only the daemon that wrote that file can answer this.
+    """
+    return hmac.new(str(proof_key).encode("utf-8"),
+                    IDENTITY_PROOF_PREFIX + str(nonce).encode("ascii"),
+                    hashlib.sha256).hexdigest()
+
+
 # --------------------------------------------------------------------------- #
 # binary frame decoding (API.md section 8)
 # --------------------------------------------------------------------------- #
@@ -943,7 +981,7 @@ def parse_result_frame(body: bytes) -> Result:
         )
     try:
         header = json.loads(body[RESULT_PREFIX_SIZE:blob_start].decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise ProtocolError("result header is not valid UTF-8 JSON: %s" % (exc,))
     if not isinstance(header, dict):
         raise ProtocolError("result header must be a JSON object")
@@ -954,7 +992,7 @@ def parse_result_frame(body: bytes) -> Result:
     if declared_blob is not None:
         try:
             declared_blob = int(declared_blob)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ProtocolError("header blob_length %r is not an integer" % (declared_blob,))
         if declared_blob != len(blob):
             raise ProtocolError(
@@ -965,7 +1003,7 @@ def parse_result_frame(body: bytes) -> Result:
         image = Size.from_dict(header["image"])
         canvas = Size.from_dict(header["model_canvas"])
         transform = CanvasTransform.from_dict(header["canvas_from_image"])
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise ProtocolError("result header missing geometry: %s" % (exc,))
     _check_geometry(image, canvas, transform)
 
@@ -978,6 +1016,7 @@ def parse_result_frame(body: bytes) -> Result:
         )
 
     instances: List[MaskInstance] = []
+    seen_ids = set()
     expected_offset = 0
     for raw in raw_instances:
         try:
@@ -988,8 +1027,15 @@ def parse_result_frame(body: bytes) -> Result:
             blen = int(raw["blob_length"])
             instance_id = int(raw.get("instance_id", len(instances)))
             score = float(raw.get("score", 0.0))
-        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
             raise ProtocolError("malformed instance entry: %s" % (exc,))
+        # A 32-bit non-negative id that is unique in the frame: the UI keys
+        # its instance list on it.
+        if not 0 <= instance_id <= 2 ** 31 - 1:
+            raise ProtocolError("instance id %d is outside [0, 2**31 - 1]" % instance_id)
+        if instance_id in seen_ids:
+            raise ProtocolError("instance id %d appears more than once" % instance_id)
+        seen_ids.add(instance_id)
 
         _check_bbox(instance_id, bbox, image, canvas, transform)
         # API.md section 16 non-negotiables 2 and 4.
@@ -1037,6 +1083,13 @@ def parse_result_frame(body: bytes) -> Result:
     encoding = str(header.get("mask_encoding", MASK_ENCODING_U8_SOFT))
     if encoding != MASK_ENCODING_U8_SOFT:
         raise ProtocolError("unsupported mask_encoding %r" % encoding)
+    prompt = header.get("prompt") or {}
+    if not isinstance(prompt, dict):
+        raise ProtocolError("result header 'prompt' must be an object")
+    try:
+        elapsed_ms = float(header.get("elapsed_ms", 0.0) or 0.0)
+    except (TypeError, ValueError) as exc:
+        raise ProtocolError("result header 'elapsed_ms' is not a number: %s" % (exc,))
 
     return Result(
         api_version=str(header.get("api_version", "")),
@@ -1045,12 +1098,12 @@ def parse_result_frame(body: bytes) -> Result:
         image_id=str(header.get("image_id", "") or ""),
         engine=str(header.get("engine", "")),
         state=str(header.get("state", JobState.DONE)),
-        prompt=dict(header.get("prompt") or {}),
+        prompt=dict(prompt),
         image=image,
         model_canvas=canvas,
         canvas_from_image=transform,
         mask_encoding=encoding,
-        elapsed_ms=float(header.get("elapsed_ms", 0.0) or 0.0),
+        elapsed_ms=elapsed_ms,
         truncated=bool(header.get("truncated", False)),
         instances=instances,
         header=header,
@@ -1107,8 +1160,10 @@ def place_instance(
 
     Step 1 inverts the daemon-reported affine (canvas -> uploaded-image);
     step 2 applies the client's own downscale (uploaded -> original);
-    step 3 rounds **each edge independently** and only then derives the size, so
-    adjacent instances tile without gaps.
+    step 3 rounds **each edge independently** -- halves up, never to even --
+    and only then derives the size, so adjacent instances tile without gaps.
+    The rectangle is clamped onto the original image and is at least 1 x 1,
+    exactly as the daemon's ``masks.source_rect_for_bbox`` computes it.
     """
     b = instance.bbox
     ix0, iy0 = transform.canvas_to_image(float(b.x0), float(b.y0))
@@ -1117,11 +1172,29 @@ def place_instance(
     u = float(source.width) / float(uploaded.width)
     v = float(source.height) / float(uploaded.height)
 
-    x0 = int(round(ix0 * u))
-    x1 = int(round(ix1 * u))
-    y0 = int(round(iy0 * v))
-    y1 = int(round(iy1 * v))
-    return Placement(x=x0, y=y0, width=max(1, x1 - x0), height=max(1, y1 - y0))
+    x0 = _clamp_int(_round_half_up(ix0 * u), 0, max(0, int(source.width) - 1))
+    y0 = _clamp_int(_round_half_up(iy0 * v), 0, max(0, int(source.height) - 1))
+    x1 = _clamp_int(_round_half_up(ix1 * u), x0 + 1, int(source.width))
+    y1 = _clamp_int(_round_half_up(iy1 * v), y0 + 1, int(source.height))
+    return Placement(x=x0, y=y0, width=x1 - x0, height=y1 - y0)
+
+
+def _round_half_up(v: float) -> int:
+    """``floor(v + 0.5)`` for ``v >= 0`` (halves away from zero below it).
+
+    The built-in ``round`` rounds halves to even, which made a placement
+    depend on a coordinate's parity and disagree with the daemon's reference
+    (``masks._round_half_up``) by a pixel.
+    """
+    if v != v:
+        raise ValueError("cannot round NaN")
+    if v >= 0.0:
+        return int(math.floor(v + 0.5))
+    return -int(math.floor(-v + 0.5))
+
+
+def _clamp_int(v: int, lo: int, hi: int) -> int:
+    return lo if v < lo else (hi if v > hi else v)
 
 
 # --------------------------------------------------------------------------- #
@@ -1186,13 +1259,13 @@ def read_runtime_json(path: Optional[str] = None) -> Optional[Dict[str, Any]]:
     try:
         with open(target, "r", encoding="utf-8") as fh:
             text = fh.read()
-    except OSError:
+    except (OSError, ValueError):  # ValueError: UnicodeDecodeError, i.e. not UTF-8
         return None
     if not text.strip():
         return None
     try:
         info = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(info, dict):
         return None
@@ -1205,7 +1278,7 @@ def read_runtime_json(path: Optional[str] = None) -> Optional[Dict[str, Any]]:
         info["started_at"] = float(info["started_at"])
         info["token"] = str(info["token"])
         info["version"] = str(info["version"])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not (0 < info["port"] < 65536) or not info["token"]:
         return None
@@ -1506,6 +1579,16 @@ def _abort_socket(sock: Any) -> None:
             pass
 
 
+def _settimeout_until(sock: Any, deadline: float) -> None:
+    """Give ``sock`` what is left of the monotonic ``deadline`` as its timeout;
+    :class:`socket.timeout` if nothing is."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise socket.timeout("timed out")
+    if sock is not None:
+        sock.settimeout(left)
+
+
 class _Connection(http.client.HTTPConnection):
     """An ``HTTPConnection`` that remembers the socket it connected.
 
@@ -1575,10 +1658,15 @@ class Sam3Client:
         pid: Optional[int] = None,
         version: str = "",
         dispatcher: Optional[Dispatcher] = None,
+        proof_key: Optional[str] = None,
     ) -> None:
         self.host = _connect_host(host)
         self.port = int(port)
         self.token = str(token)
+        #: ``runtime.json``'s ``proof_key``.  When set, :meth:`hello` requires
+        #: the identity proof; without it (a remote daemon, known only by URL
+        #: and token) the nonce proof is what is checked.
+        self.proof_key = proof_key or None
         self.connect_timeout = float(connect_timeout)
         self.read_timeout = float(read_timeout)
         self.api_version = api_version
@@ -1594,6 +1682,9 @@ class Sam3Client:
         self._dispatcher_owned = dispatcher is None
 
         self._rid_lock = threading.Lock()
+        #: Held across "is it still the latest?" and its POST (``claim=False``);
+        #: never taken by anything the GTK thread calls.
+        self._post_lock = threading.Lock()
         self._rid_counter = 0
         self._latest: Dict[str, str] = {}
         #: image_id -> uploaded (width, height), to check result frames against.
@@ -1602,7 +1693,13 @@ class Sam3Client:
     # -- construction ------------------------------------------------------ #
     @classmethod
     def from_runtime_info(cls, info: Dict[str, Any], **kwargs: Any) -> "Sam3Client":
-        """Build from a parsed ``runtime.json`` object."""
+        """Build from a parsed ``runtime.json`` object.
+
+        Its ``proof_key``, when it has one, becomes the client's: a daemon
+        found through ``runtime.json`` must make the identity proof.
+        """
+        proof_key = info.get("proof_key")
+        kwargs.setdefault("proof_key", proof_key if isinstance(proof_key, str) else None)
         return cls(
             host=str(info.get("host", "127.0.0.1")),
             port=int(info["port"]),
@@ -1765,6 +1862,10 @@ class Sam3Client:
         ``max_bytes``; a chunked or unsized body is refused outright (§1: every
         response carries ``Content-Length``).  Whatever is on the other end of
         the socket, it cannot make this process buffer more than that.
+
+        ``timeout`` bounds the whole exchange, not each ``recv``: the answer
+        is read against one monotonic deadline, so a peer that sends a byte
+        just inside every socket timeout cannot stretch it (API.md §3.3 step 3).
         """
         t = float(self.read_timeout if timeout is None else timeout)
         hdrs = self._headers(headers)
@@ -1772,13 +1873,16 @@ class Sam3Client:
 
         last_exc: Optional[BaseException] = None
         for attempt in (0, 1):
+            deadline = time.monotonic() + t
             conn, reused = self._checkout(t, fresh=attempt > 0)
             keep = False
             resp = None
             try:
                 conn.request(method, path, body=body, headers=hdrs)
+                sock = getattr(conn, "last_sock", None) or getattr(conn, "sock", None)
+                _settimeout_until(sock, deadline)
                 resp = conn.getresponse()
-                data = self._read_body(resp, max_bytes, method, path)
+                data = self._read_body(resp, max_bytes, method, path, sock, deadline)
                 status = resp.status
                 resp_headers = {k.lower(): v for k, v in resp.getheaders()}
                 keep = not resp.will_close
@@ -1818,7 +1922,8 @@ class Sam3Client:
         raise DaemonDied("request failed: %s" % (last_exc,))  # pragma: no cover - unreachable
 
     @staticmethod
-    def _read_body(resp: http.client.HTTPResponse, max_bytes: int, method: str, path: str) -> bytes:
+    def _read_body(resp: http.client.HTTPResponse, max_bytes: int, method: str, path: str,
+                   sock: Any = None, deadline: Optional[float] = None) -> bytes:
         problem = ""
         length = resp.length
         if getattr(resp, "chunked", False):
@@ -1829,13 +1934,29 @@ class Sam3Client:
             problem = "a %d-byte response exceeds the %d-byte limit" % (length, max_bytes)
         if problem:
             raise ProtocolError("%s %s: %s" % (method, path, problem))
-        return resp.read(length) if length else b""
+        if not length:
+            return b""
+        if deadline is None:
+            return resp.read(length)
+        # One recv at a time, each given only what is left of the deadline.
+        # A body cut short ends the loop with what arrived, as read(length) does.
+        chunks: List[bytes] = []
+        left = length
+        while left > 0:
+            _settimeout_until(sock, deadline)
+            chunk = resp.read1(min(left, 1 << 16))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        resp.read()  # nothing is left: marks the response complete, as read(length) does
+        return b"".join(chunks)
 
     @staticmethod
     def _decode_json(data: bytes, what: str) -> Any:
         try:
             return json.loads(data.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
+        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
             raise ProtocolError("%s: response is not valid JSON: %s" % (what, exc))
 
     def _raise_for_status(self, status: int, data: bytes, what: str) -> None:
@@ -1851,7 +1972,7 @@ class Sam3Client:
                 message = str(err.get("message", ""))
                 d = err.get("detail")
                 detail = d if isinstance(d, dict) else {}
-        except (ValueError, UnicodeDecodeError, AttributeError):
+        except (ValueError, UnicodeDecodeError, AttributeError, RecursionError):
             message = data[:200].decode("utf-8", "replace")
         # The token is a capability (§2): whatever the other end chose to echo
         # back must not carry it into an error dialog or a log line.
@@ -1863,7 +1984,8 @@ class Sam3Client:
             raise VersionMismatch(
                 message,
                 client_api=self.api_version,
-                server_api=str(detail.get("api_version", "")),
+                # The daemon names its own version "daemon" in the detail.
+                server_api=str(detail.get("api_version") or detail.get("daemon") or ""),
                 detail=detail,
                 status=status,
             )
@@ -1914,11 +2036,39 @@ class Sam3Client:
         """
         if not request_id:
             return self.next_request_id(image_id)
+        return self.claim_request_id(image_id, request_id)
+
+    def claim_request_id(self, image_id: Optional[str], request_id: str) -> str:
+        """Record ``request_id`` as the latest for ``image_id``; thread-safe.
+
+        For a caller that allocates its own ids on one thread (the dialog, on
+        the GTK thread) and prompts on others: claiming at allocation, then
+        prompting with ``run_text(..., claim=False)``, keeps "latest" in the
+        order the user asked, whichever worker thread runs first.
+        """
         rid = str(request_id)
         _validate_request_id(rid)
         with self._rid_lock:
             self._latest[image_id or ""] = rid
         return rid
+
+    def _post_if_latest(self, image_id: str, request_id: Optional[str],
+                        post: Callable[[str], "JobAccepted"]) -> Optional["JobAccepted"]:
+        """``post(rid)`` unless ``request_id`` is no longer the latest for
+        ``image_id`` -- then ``None``, and nothing is sent.
+
+        The check and the POST happen under one lock, so prompts reach the
+        daemon in the order they were claimed: a newer one can never be
+        overtaken by an older one that passed its check just before.
+        """
+        if not request_id:
+            raise ValueError("claim=False needs the request_id the caller claimed")
+        rid = str(request_id)
+        _validate_request_id(rid)
+        with self._post_lock:
+            if not self.is_latest(image_id, rid):
+                return None
+            return post(rid)
 
     def latest_request_id(self, image_id: Optional[str] = None) -> Optional[str]:
         with self._rid_lock:
@@ -1942,11 +2092,14 @@ class Sam3Client:
     def hello(self, *, check: bool = True, timeout: Optional[float] = None) -> Hello:
         """``GET /hello``.  Cheap; never loads a model.
 
-        Every call sends a fresh nonce (``X-Sam3-Nonce``) and requires the
-        daemon's ``nonce_proof`` -- an HMAC of it keyed by the bearer token --
-        in the answer.  Anything that cannot produce it raises
-        :class:`DaemonIdentityError` and must not be used: it is not the
-        daemon that wrote ``runtime.json`` (or it predates API 1.1).
+        Every call sends a fresh nonce (``X-Sam3-Nonce``) and requires a proof
+        over it in the answer.  With a ``proof_key`` (a daemon found through
+        ``runtime.json``) that is the ``identity_proof``, keyed by a secret
+        that never travels; without one (a remote daemon, known by URL and
+        token) the ``nonce_proof``, keyed by the bearer token.  Anything that
+        cannot produce it raises :class:`DaemonIdentityError` and must not be
+        used: it is not the daemon that wrote ``runtime.json`` (or it predates
+        the proof).
 
         With ``check=True`` (the default) an incompatible API major raises
         :class:`VersionMismatch` -- step 4 of the find-or-spawn handshake.
@@ -1956,24 +2109,28 @@ class Sam3Client:
             "GET", "/hello", timeout=self.connect_timeout if timeout is None else timeout,
             headers={NONCE_HEADER: nonce},
         )
+        if self.proof_key:
+            key, expected = IDENTITY_PROOF_KEY, identity_proof(self.proof_key, nonce)
+        else:
+            key, expected = NONCE_PROOF_KEY, nonce_proof(self.token, nonce)
         reason = ""
         try:
             hello = Hello.from_dict(payload)
-        except (TypeError, ValueError, AttributeError) as exc:
+        except (TypeError, ValueError, AttributeError, KeyError, OverflowError) as exc:
             hello = None
             reason, problem = DaemonIdentityError.MALFORMED, "a malformed /hello (%s)" % (exc,)
         else:
-            proof = payload.get(NONCE_PROOF_KEY)
+            proof = payload.get(key)
             if proof is None or proof == "":
-                reason, problem = DaemonIdentityError.MISSING, "no %s" % NONCE_PROOF_KEY
+                reason, problem = DaemonIdentityError.MISSING, "no %s" % key
             elif not isinstance(proof, str) or not hmac.compare_digest(
-                    proof.encode("utf-8", "replace"), nonce_proof(self.token, nonce).encode("ascii")):
-                reason, problem = DaemonIdentityError.WRONG, "a wrong %s" % NONCE_PROOF_KEY
+                    proof.encode("utf-8", "replace"), expected.encode("ascii")):
+                reason, problem = DaemonIdentityError.WRONG, "a wrong %s" % key
         if reason:
             raise DaemonIdentityError(
                 "the process answering at %s sent %s in its /hello: it cannot prove it "
-                "holds this daemon's token, so it is not the sam3gimpd that wrote "
-                "runtime.json (or it is older than API %s)" % (self.base_url, problem, API_VERSION),
+                "is the sam3gimpd that wrote runtime.json (or it is older than API %s)"
+                % (self.base_url, problem, API_VERSION),
                 hello=hello, reason=reason,
             )
         if check and not versions_compatible(self.api_version, hello.api_version):
@@ -2220,6 +2377,10 @@ class Sam3Client:
         ``stall_timeout`` seconds -- or, if the caller set one, when the overall
         ``timeout`` runs out.  A slow machine that keeps advancing is waited
         for; a wedged daemon is not.
+
+        A poll that comes back well before its ``wait`` with nothing changed
+        -- a peer that ignores ``?wait=`` -- is followed by a short pause
+        (:data:`_EARLY_POLL_PAUSE`) rather than polled again at once.
         """
         start = time.monotonic()
         cap = None if timeout is None else start + max(0.0, float(timeout))
@@ -2241,11 +2402,20 @@ class Sam3Client:
                 on_progress(status)
             last = status
             current = (status.state, status.stage, status.progress, status.queue_position)
-            if current != mark:
+            changed = current != mark
+            if changed:
                 mark = current
                 moved_at = time.monotonic()
             if finished(status):
                 return status
+            after = time.monotonic()
+            asked = min(budget, Limits.MAX_LONG_POLL_SECONDS)
+            if not changed and after - now < asked - _EARLY_POLL_SLACK:
+                pause = min(_EARLY_POLL_PAUSE, moved_at + stall - after)
+                if cap is not None:
+                    pause = min(pause, cap - after)
+                if pause > 0:
+                    time.sleep(pause)
 
     def wait_for_job(
         self,
@@ -2311,17 +2481,31 @@ class Sam3Client:
         stall_timeout: float = DEFAULT_STALL_TIMEOUT,
         poll_wait: float = 10.0,
         on_progress: Optional[Callable[[JobStatus], Any]] = None,
+        claim: bool = True,
     ) -> Optional[Result]:
         """PCS prompt end to end.  ``None`` means "superseded, show nothing".
 
         Waits as :meth:`wait_for_job` does: until the job stalls, or until
         ``timeout`` if the caller gives one.
+
+        ``claim=True`` records ``request_id`` (or a fresh id) as the latest for
+        ``image_id``, here, on the calling thread.  ``claim=False`` is for a
+        caller that claimed ``request_id`` itself with
+        :meth:`claim_request_id`: the prompt is posted only while that id is
+        still the latest, and ``None`` -- with nothing sent -- once it is not.
         """
         text = _check_text(text)
         norm_boxes = _normalise_boxes(boxes)
-        rid = self._claim_request_id(image_id, request_id)
-        accepted = self._post_text(image_id, text, rid, score_threshold, max_instances,
-                                   norm_boxes, None)
+        if claim:
+            rid = self._claim_request_id(image_id, request_id)
+            accepted = self._post_text(image_id, text, rid, score_threshold, max_instances,
+                                       norm_boxes, None)
+        else:
+            maybe = self._post_if_latest(image_id, request_id, lambda rid: self._post_text(
+                image_id, text, rid, score_threshold, max_instances, norm_boxes, None))
+            if maybe is None:
+                return None
+            accepted, rid = maybe, str(request_id)
         return self.wait_for_job(
             accepted.job_id,
             timeout=timeout,
@@ -2345,14 +2529,23 @@ class Sam3Client:
         stall_timeout: float = DEFAULT_STALL_TIMEOUT,
         poll_wait: float = 10.0,
         on_progress: Optional[Callable[[JobStatus], Any]] = None,
+        claim: bool = True,
     ) -> Optional[Result]:
         """PVS prompt end to end.  ``None`` means "superseded, show nothing".
 
-        Waits as :meth:`wait_for_job` does.
+        Waits as :meth:`wait_for_job` does; ``claim`` is as in :meth:`run_text`.
         """
         pts, norm_box = _check_points(points, box)
-        rid = self._claim_request_id(image_id, request_id)
-        accepted = self._post_points(image_id, pts, norm_box, rid, multimask, max_instances, None)
+        if claim:
+            rid = self._claim_request_id(image_id, request_id)
+            accepted = self._post_points(image_id, pts, norm_box, rid, multimask, max_instances,
+                                         None)
+        else:
+            maybe = self._post_if_latest(image_id, request_id, lambda rid: self._post_points(
+                image_id, pts, norm_box, rid, multimask, max_instances, None))
+            if maybe is None:
+                return None
+            accepted, rid = maybe, str(request_id)
         return self.wait_for_job(
             accepted.job_id,
             timeout=timeout,

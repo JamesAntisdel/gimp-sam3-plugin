@@ -513,6 +513,30 @@ def _make_executable(path: Path) -> None:
     path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+class TargetOverlapsSource(ValueError):
+    """The target is the source, or one lies inside the other."""
+
+
+def _refuse_overlap(source: Path, target: Path) -> None:
+    """Refuse a target that resolves to the source, or contains it, or lies
+    inside it.
+
+    A plug-ins entry that is a link to the checkout is a natural way to
+    develop; syncing through it copied files onto themselves, and ``--clean``
+    -- which deletes whatever the target holds that the source does not ship
+    -- deleted the checkout's untracked files.
+    """
+    src = Path(os.path.realpath(str(source)))
+    dst = Path(os.path.realpath(str(target)))
+    if src == dst or src in dst.parents or dst in src.parents:
+        raise TargetOverlapsSource(
+            "the target %s resolves to %s, which is the plug-in source %s or "
+            "overlaps it (a link to the checkout?); nothing was copied or deleted. "
+            "Point --dest at GIMP's plug-ins directory, or keep the link and "
+            "skip the sync." % (target, dst, src)
+        )
+
+
 def sync(
     source: Path = None,
     dest_root: Path = None,
@@ -528,6 +552,9 @@ def sync(
     ``clean`` deletes files under the target that the source no longer has --
     off by default, because a stray file in a plug-in directory is harmless and
     deleting things the user did not ask about is not.
+
+    Raises :class:`TargetOverlapsSource` when the target resolves to the
+    source, or either contains the other.
     """
     source = default_source_dir() if source is None else Path(source)
     if not source.is_dir():
@@ -541,6 +568,7 @@ def sync(
 
     dest_root = resolve_plugin_dir() if dest_root is None else Path(dest_root)
     target = dest_root / PLUGIN_NAME
+    _refuse_overlap(source, target)
     report = SyncReport(source, target, dry_run=dry_run)
 
     files, skipped = select_source_files(source)
@@ -801,7 +829,7 @@ def main(argv=None) -> int:
             return 0
 
         report = sync(source, dest_root, dry_run=args.dry_run, clean=args.clean)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, TargetOverlapsSource) as exc:
         sys.stderr.write("error: %s\n" % (exc,))
         return 2
     except OSError as exc:

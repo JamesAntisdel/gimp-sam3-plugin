@@ -77,8 +77,11 @@ Dependencies
 Standard library only, **plus numpy if -- and only if -- it happens to be
 importable**.  The base ``pip install sam3gimpd`` has zero runtime dependencies and
 ``--stub`` mode must never import anything heavy, so every numpy fast path has
-a pure-Python fallback that produces byte-identical output.  The tests exercise
-both by monkeypatching the module-level handle to ``None``.  torch is never
+a pure-Python fallback that produces byte-identical output -- with one
+exception: quantising *logits* calls ``np.exp`` on one path and ``math.exp``
+on the other, which may differ in the last ulp, so a logit landing exactly on
+a rounding boundary can come out one apart.  The tests exercise both by
+monkeypatching the module-level handle to ``None``.  torch is never
 imported: a torch tensor is accepted by duck-typing (``.detach().cpu().numpy()``)
 and converted by its own methods.
 """
@@ -231,8 +234,10 @@ def _round_half_up(v: float) -> int:
 
     Python's built-in ``round`` is banker's rounding, which makes geometry
     depend on the parity of a coordinate -- fine statistically, maddening when
-    two adjacent rectangles must tile.  API.md §9 says "round"; every rounding
-    in this project means this one.
+    two adjacent rectangles must tile.  API.md §9 defines its "round" as
+    ``floor(v + 0.5)``, which this is for every ``v >= 0``; a negative tie
+    (never an edge §9 can produce, and clamped to 0 there anyway) goes away
+    from zero instead.
     """
     if v != v:
         raise ValueError("cannot round NaN")
@@ -393,8 +398,11 @@ def _detect_kind_seq(values: Sequence[Any]) -> str:
     2. anything outside ``[0, 1]`` -> logits;
     3. otherwise -> probabilities.
 
-    An all-zero or 0/1 mask is ambiguous between (1) and (3) and quantises
-    identically either way, so the ambiguity is harmless.
+    So a 0/1 mask of plain integers is read as probabilities and comes out
+    0/255.  Values *stored* as uint8 -- ``bytes``, ``bytearray``,
+    ``array('B')`` or a numpy ``uint8`` array -- never get here: they are
+    already quantised and pass through unchanged, so ``[0, 1]`` stays
+    ``[0, 1]`` whichever of those types carries it.
     """
     vmin = None
     vmax = None
@@ -422,6 +430,9 @@ def _detect_kind_np(arr: Any) -> str:
     np = _np()
     if arr.dtype == np.bool_:
         return "prob"
+    if arr.dtype == np.uint8:
+        # Already quantised, exactly as ``bytes`` are on the pure path.
+        return "u8"
     if arr.dtype.kind in ("u", "i"):
         if arr.size == 0:
             return "u8"
@@ -462,9 +473,12 @@ def quantise_u8(
     ``"prob"``
         ``value = round(255 * clamp(p, 0, 1))``.
     ``"u8"``
-        already 0-255; rounded and clamped, otherwise passed through.
+        already 0-255; rounded and clamped (``+inf`` to 255, ``-inf`` to 0),
+        otherwise passed through.
     ``"auto"``
-        detected per :func:`_detect_kind_seq` / :func:`_detect_kind_np`.
+        uint8 storage (``bytes``, ``bytearray``, ``array('B')``, numpy
+        ``uint8``) is ``"u8"``; anything else is detected per
+        :func:`_detect_kind_seq` / :func:`_detect_kind_np`.
 
     NaN is mapped to 0 ("outside"), which is the safe direction: a NaN pixel
     disappears from the mask rather than punching a hole of certainty into it.
@@ -479,7 +493,8 @@ def quantise_u8(
             return np.ascontiguousarray(arr).tobytes(), w, h
         f = arr.astype(np.float64, copy=True)
         f = np.nan_to_num(f, nan=(-_SIGMOID_CLAMP if use == "logit" else 0.0),
-                          posinf=_SIGMOID_CLAMP, neginf=-_SIGMOID_CLAMP)
+                          posinf=(255.0 if use == "u8" else _SIGMOID_CLAMP),
+                          neginf=-_SIGMOID_CLAMP)
         if use == "logit":
             f = 1.0 / (1.0 + np.exp(-np.clip(f, -_SIGMOID_CLAMP, _SIGMOID_CLAMP)))
             f = f * 255.0
@@ -493,7 +508,9 @@ def quantise_u8(
         out = np.clip(out, 0.0, 255.0).astype(np.uint8)
         return np.ascontiguousarray(out).tobytes(), w, h
 
-    if isinstance(values, (bytes, bytearray)) and kind in ("auto", "u8"):
+    if kind in ("auto", "u8") and (
+            isinstance(values, (bytes, bytearray))
+            or (isinstance(values, array) and values.typecode == "B")):
         return bytes(values), w, h
 
     use = _detect_kind_seq(values) if kind == "auto" else kind
@@ -518,7 +535,10 @@ def quantise_u8(
             fv = float(v)
             if fv != fv:
                 fv = 0.0
-            out[i] = _clamp_int(int(math.floor(fv + 0.5)), 0, 255)
+            # Clamped before rounding, as the numpy path does: an infinity
+            # cannot be floored into an int.
+            fv = 0.0 if fv < 0.0 else (255.0 if fv > 255.0 else fv)
+            out[i] = int(math.floor(fv + 0.5))
     else:
         raise ValueError("unknown mask kind %r" % (kind,))
     return bytes(out), w, h
@@ -817,11 +837,13 @@ def encode_result(
 ) -> Tuple[ResultHeader, bytes]:
     """Build ``(header, frame_bytes)`` for a finished job.
 
-    Instances are sorted by score **descending** (API.md §8.2), then clipped to
-    ``max_instances`` -- setting ``truncated`` when that drops anything -- then
-    quantised and cropped.  A mask with nothing above ``cutoff`` is dropped
-    entirely rather than sent as a degenerate rectangle, and ``instance_id`` is
-    assigned after that so ids are always ``0..N-1`` in returned order.
+    Instances are sorted by score **descending** (API.md §8.2), then quantised
+    and cropped in that order.  A mask with nothing above ``cutoff`` is dropped
+    entirely rather than sent as a degenerate rectangle, and only what is left
+    is clipped to ``max_instances`` -- setting ``truncated`` when that drops a
+    mask -- so empty masks at the top cannot crowd out real ones.
+    ``instance_id`` is assigned last, so ids are always ``0..N-1`` in returned
+    order.
 
     The header is returned alongside the bytes because ``GET /jobs/{id}?meta=1``
     serves exactly this object as JSON; the server must not rebuild it.
@@ -832,11 +854,9 @@ def encode_result(
 
     items = [_coerce_soft(m) for m in masks]
     items.sort(key=lambda s: float(s.score), reverse=True)
+    limit: Optional[int] = None
     if max_instances is not None:
         limit = _clamp_int(int(max_instances), 1, Limits.MAX_INSTANCES)
-        if len(items) > limit:
-            items = items[:limit]
-            truncated = True
 
     instances: List[MaskInstance] = []
     blobs: List[bytes] = []
@@ -845,6 +865,9 @@ def encode_result(
                           cutoff=cutoff, pad=pad, canvas=canvas)
         if enc is None:
             continue
+        if limit is not None and len(instances) >= limit:
+            truncated = True
+            break
         instances.append(enc.to_instance(len(instances), item.score, item.label))
         blobs.append(enc.data)
 
@@ -1205,12 +1228,20 @@ def _axis_weights(src_n: int, dst_n: int) -> List[Tuple[int, List[float]]]:
     return out
 
 
-def _weight_matrix(src_n: int, dst_n: int):
+def _tap_table(src_n: int, dst_n: int):
+    """``(index, weight)`` arrays, ``(dst_n, taps)``: tap ``k`` of destination
+    ``i`` reads source ``index[i, k]`` with ``weight[i, k]``.  Short rows are
+    padded with weight 0, which adds exactly nothing."""
     np = _np()
-    m = np.zeros((dst_n, src_n), dtype=np.float64)
-    for i, (i0, ws) in enumerate(_axis_weights(src_n, dst_n)):
-        m[i, i0:i0 + len(ws)] = ws
-    return m
+    weights = _axis_weights(src_n, dst_n)
+    taps = max(len(ws) for _i0, ws in weights)
+    index = np.zeros((dst_n, taps), dtype=np.intp)
+    weight = np.zeros((dst_n, taps), dtype=np.float64)
+    for i, (i0, ws) in enumerate(weights):
+        index[i, :] = i0
+        index[i, :len(ws)] = np.arange(i0, i0 + len(ws))
+        weight[i, :len(ws)] = ws
+    return index, weight
 
 
 def _resample_planar(buf: bytes, sw: int, sh: int, dw: int, dh: int, ch: int) -> bytes:
@@ -1223,11 +1254,23 @@ def _resample_planar(buf: bytes, sw: int, sh: int, dw: int, dh: int, ch: int) ->
 
     np = _np()
     if np is not None:
+        # Each output is ``0.0 + s0*w0 + s1*w1 + ...``, tap by tap, exactly as
+        # the loops below add it up, so the two paths agree to the bit and a
+        # value on a .5 boundary rounds the same way in both.  (A matrix
+        # product sums in an order of its own choosing and did not.)
         arr = np.frombuffer(buf, dtype=np.uint8).reshape(sh, sw, ch).astype(np.float64)
         if dw != sw:
-            arr = np.einsum("yxc,dx->ydc", arr, _weight_matrix(sw, dw))
+            index, weight = _tap_table(sw, dw)
+            acc = np.zeros((sh, dw, ch), dtype=np.float64)
+            for k in range(index.shape[1]):
+                acc += arr[:, index[:, k], :] * weight[None, :, k, None]
+            arr = acc
         if dh != sh:
-            arr = np.einsum("yxc,dy->dxc", arr, _weight_matrix(sh, dh))
+            index, weight = _tap_table(sh, dh)
+            acc = np.zeros((dh, arr.shape[1], ch), dtype=np.float64)
+            for k in range(index.shape[1]):
+                acc += arr[index[:, k], :, :] * weight[:, k, None, None]
+            arr = acc
         out = np.clip(np.floor(arr + 0.5), 0.0, 255.0).astype(np.uint8)
         return np.ascontiguousarray(out).tobytes()
 

@@ -101,26 +101,17 @@ def have_gpu() -> bool:
 
 
 def have_weights() -> bool:
-    """True when the gated SAM 3 checkpoint appears to be cached locally.
+    """True when the gated SAM 3 checkpoint is on disk, complete.
 
-    Cheap and heuristic on purpose: it looks for a ``models--facebook--sam3``
-    directory under HF_HOME / the sam3-gimp cache, and never hits the network.
+    Asks the daemon's own rule (``modelmgr.weights_available``), so a test
+    marked ``needs_weights`` runs exactly when the daemon would load the
+    weights.  Never touches the network.
     """
 
     def _check() -> bool:
-        roots = []
-        for env in ("SAM3_WEIGHTS_DIR", "HF_HOME", "HUGGINGFACE_HUB_CACHE"):
-            v = os.environ.get(env)
-            if v:
-                roots.append(Path(v))
-        roots.append(Path(os.path.expanduser("~")) / ".cache" / "huggingface")
-        for root in roots:
-            if not root.exists():
-                continue
-            for pattern in ("models--facebook--sam3", "hub/models--facebook--sam3"):
-                if (root / pattern).exists():
-                    return True
-        return False
+        from sam3gimpd import modelmgr
+
+        return modelmgr.weights_available()
 
     return _probe("weights", _check)
 
