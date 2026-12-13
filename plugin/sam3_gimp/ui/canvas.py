@@ -105,6 +105,7 @@ __all__ = [
     "filter_by_score",
     "hit_test",
     "instance_color",
+    "clean_label",
     # contours
     "trace_contours",
     "simplify_polyline",
@@ -364,7 +365,7 @@ class Instance:
             )
         self.instance_id = int(instance_id)
         self.score = float(score)
-        self.label = label or ""
+        self.label = clean_label(label)
         self.bbox = bbox
         self.mask_width = mask_width
         self.mask_height = mask_height
@@ -404,6 +405,32 @@ class Instance:
         return "Instance(id=%d, score=%.3f, label=%r, bbox=%r)" % (
             self.instance_id, self.score, self.label, self.bbox,
         )
+
+
+#: Longest label shown for an instance, in characters.
+LABEL_MAX_CHARS = 120
+
+
+def clean_label(text):
+    """A daemon-supplied instance label, made safe to show.
+
+    Labels reach GTK (the dialog's instance list) and cairo (the hover badge)
+    straight from the result header.  A lone surrogate cannot be encoded as
+    UTF-8 and raised inside the result's idle callback, leaving the dialog on
+    "Segmenting…"; a NUL cut the list row short and made cairo refuse the
+    badge, so every frame drawn while hovering raised; nothing bounded the
+    length.  Unencodable characters become ``?``, control characters are
+    dropped (whitespace ones become a space), and the length is capped.
+    """
+    if text is None:
+        return ""
+    text = text if isinstance(text, str) else str(text)
+    text = text.encode("utf-8", "replace").decode("utf-8")
+    text = "".join(ch if ch.isprintable() else (" " if ch.isspace() else "")
+                   for ch in text).strip()
+    if len(text) > LABEL_MAX_CHARS:
+        text = text[:LABEL_MAX_CHARS - 1].rstrip() + "…"
+    return text
 
 
 def instance_color(index):
@@ -549,8 +576,12 @@ def trace_contours(binary, width, height, max_contours=48, max_points=20000):
 
     Seed pixels are found by run-scanning each row with :meth:`bytes.find`, so
     the cost is proportional to the number of runs plus the total boundary
-    length -- not to the mask area.  Both ``max_*`` arguments are belt-and-braces
-    caps for pathological (noisy) masks.
+    length -- not to the mask area.  Both ``max_*`` arguments are caps for
+    pathological masks, and ``max_points`` bounds every loop as it is traced,
+    not just the total afterwards: one comb-like mask (a railing, blinds) is a
+    single boundary of up to a million pixels, and tracing it whole held the
+    GTK thread for seconds before the cap was even looked at.  A loop cut off
+    at the budget is returned as far as it got, open, and spends the budget.
     """
     if width <= 0 or height <= 0 or len(binary) < width * height:
         return []
@@ -568,7 +599,8 @@ def trace_contours(binary, width, height, max_contours=48, max_points=20000):
                 break
             x = i - base
             if (x, y) not in visited:
-                contour = _trace_one(binary, width, height, x, y, step_cap)
+                contour = _trace_one(binary, width, height, x, y,
+                                     min(step_cap, max_points - total_points))
                 for pt in contour:
                     visited.add(pt)
                 if len(contour) >= 3:
@@ -626,12 +658,17 @@ def _trace_one(binary, width, height, sx, sy, step_cap):
     return contour
 
 
-def simplify_polyline(points, epsilon):
+def simplify_polyline(points, epsilon, max_work=None):
     """Iterative Douglas-Peucker.
 
     Iterative rather than recursive because a 1008-px contour can be thousands
     of points deep and CPython's recursion limit is not a place to find that
     out.  Endpoints are always kept.
+
+    ``max_work`` bounds the effort, counted in point-to-chord distances.
+    Douglas-Peucker is quadratic on zig-zag boundaries -- a comb, a railing,
+    fur -- and once the budget is spent every point not yet examined is
+    simply kept: the result stays exact, only less simplified.
     """
     n = len(points)
     if n < 3 or epsilon <= 0:
@@ -639,10 +676,16 @@ def simplify_polyline(points, epsilon):
     keep = [False] * n
     keep[0] = keep[n - 1] = True
     stack = [(0, n - 1)]
+    work = 0
     while stack:
         i, j = stack.pop()
         if j <= i + 1:
             continue
+        if max_work is not None and work >= max_work:
+            for k in range(i + 1, j):
+                keep[k] = True
+            continue
+        work += j - i - 1
         ax, ay = points[i]
         bx, by = points[j]
         dx = bx - ax
@@ -668,6 +711,13 @@ def simplify_polyline(points, epsilon):
     return [points[k] for k in range(n) if keep[k]]
 
 
+#: :func:`simplify_polyline`'s budget for an outline, per traced point.  An
+#: ordinary outline needs a small fraction of it (Douglas-Peucker is
+#: ``n log n`` on smooth shapes); with the tracer's point budget it bounds the
+#: whole simplification, whatever the mask.
+SIMPLIFY_WORK_PER_POINT = 64
+
+
 def contour_polygons(mask, mask_width, mask_height, threshold, epsilon=0.75):
     """Simplified outline polygons of a soft mask, in **mask-local** coordinates.
 
@@ -678,7 +728,7 @@ def contour_polygons(mask, mask_width, mask_height, threshold, epsilon=0.75):
     polys = []
     for contour in trace_contours(binary, mask_width, mask_height):
         pts = [(x + 0.5, y + 0.5) for (x, y) in contour]
-        pts = simplify_polyline(pts, epsilon)
+        pts = simplify_polyline(pts, epsilon, max_work=SIMPLIFY_WORK_PER_POINT * len(pts))
         if len(pts) >= 3:
             polys.append(pts)
     return polys
@@ -769,6 +819,7 @@ if GTK_AVAILABLE:
     _MODE_POINTS = "points"
 
     _CLICK_SLOP_PX = 4.0  # a press/release further apart than this is a drag, not a click
+    _CONTOUR_SETTLE_MS = 150  # the mask threshold rests this long before the outline is retraced
 
     # PyGObject's Gdk.Event override shadows the union member names (``event.button``
     # yields the GdkEventButton *struct*, not the button number) on a generic
@@ -912,6 +963,7 @@ if GTK_AVAILABLE:
             self._show_ants = True
             self._ants_phase = 0.0
             self._ants_source = 0
+            self._contour_source = 0   # pending trace of the active outline (_contours_for)
 
             self.set_can_focus(True)
             self.set_size_request(320, 240)
@@ -928,7 +980,7 @@ if GTK_AVAILABLE:
                 | Gdk.EventMask.KEY_RELEASE_MASK
                 | Gdk.EventMask.FOCUS_CHANGE_MASK
             )
-            self.connect("destroy", lambda *_a: self._stop_ants())
+            self.connect("destroy", lambda *_a: (self._stop_ants(), self._cancel_contours()))
 
         # ------------------------------------------------------------------ #
         # image
@@ -1110,6 +1162,8 @@ if GTK_AVAILABLE:
             self._alpha_cache.clear()
             self._overlay_cache = None
             self._contour_cache.clear()
+            # Traced again once the slider has rested, not on every step of a drag.
+            self._schedule_contours(_CONTOUR_SETTLE_MS)
             if notify:
                 self.emit("threshold-changed", self._mask_threshold, self._score_threshold)
             self.queue_draw()
@@ -1299,8 +1353,9 @@ if GTK_AVAILABLE:
             ix, iy = self._affine.to_image(cx, cy)
             return image_to_widget(self._view, ix, iy)
 
-        def instance_at_widget(self, wx, wy):
-            """Hit-test a widget point against the *currently visible* instances."""
+        def instance_at_widget(self, wx, wy, require_visible=True):
+            """Hit-test a widget point against the *currently visible* instances
+            (or, with ``require_visible=False``, the unticked ones as well)."""
             cx, cy = self.widget_to_canvas_point(wx, wy)
             return hit_test(
                 self._instances,
@@ -1308,8 +1363,18 @@ if GTK_AVAILABLE:
                 cy,
                 mask_threshold=self._mask_threshold,
                 score_threshold=self._score_threshold,
-                require_visible=True,
+                require_visible=require_visible,
             )
+
+        def _click_target(self, wx, wy):
+            """The instance a ``select``-mode click toggles: the ticked one
+            under the pointer -- what the user sees there -- or, when none is,
+            an unticked one there, which the click ticks again.  Hit-testing
+            ticked instances alone meant a click could only ever untick."""
+            inst = self.instance_at_widget(wx, wy)
+            if inst is None:
+                inst = self.instance_at_widget(wx, wy, require_visible=False)
+            return inst
 
         # ------------------------------------------------------------------ #
         # cached derived data
@@ -1332,16 +1397,46 @@ if GTK_AVAILABLE:
             return surface
 
         def _contours_for(self, inst):
-            """Simplified mask-local outline polygons for the marching ants."""
-            key = inst.instance_id
-            cached = self._contour_cache.get(key)
+            """Simplified mask-local outline polygons for the marching ants,
+            or ``None`` while they are still to be traced.
+
+            Never traced here, inside ``do_draw``: a frame must not wait on
+            an outline.  A miss schedules :meth:`_trace_active` and this
+            frame goes without the ants; the trace redraws when it is done.
+            """
+            cached = self._contour_cache.get(inst.instance_id)
             if cached is not None and cached[0] == self._mask_threshold:
                 return cached[1]
-            polys = contour_polygons(
-                inst.mask, inst.mask_width, inst.mask_height, self._mask_threshold
-            )
-            self._contour_cache[key] = (self._mask_threshold, polys)
-            return polys
+            if not self._contour_source:
+                self._schedule_contours(0)
+            return None
+
+        def _schedule_contours(self, delay_ms):
+            """(Re)start the timer that traces the active outline."""
+            self._cancel_contours()
+            if delay_ms > 0:
+                self._contour_source = GLib.timeout_add(delay_ms, self._trace_active)
+            else:
+                self._contour_source = GLib.idle_add(self._trace_active)
+
+        def _cancel_contours(self):
+            if self._contour_source:
+                GLib.source_remove(self._contour_source)
+                self._contour_source = 0
+
+        def _trace_active(self):
+            self._contour_source = 0
+            inst = self.get_instance(self._active_id) if self._show_ants else None
+            if inst is None:
+                return False
+            cached = self._contour_cache.get(inst.instance_id)
+            if cached is None or cached[0] != self._mask_threshold:
+                polys = contour_polygons(
+                    inst.mask, inst.mask_width, inst.mask_height, self._mask_threshold
+                )
+                self._contour_cache[inst.instance_id] = (self._mask_threshold, polys)
+                self.queue_draw()
+            return False
 
         # ------------------------------------------------------------------ #
         # drawing
@@ -1539,21 +1634,27 @@ if GTK_AVAILABLE:
             x0, y0 = image_to_widget(self._view, ix0, iy0)
             text = "%s %.2f" % (inst.label or "instance %d" % inst.instance_id, inst.score)
             cr.save()
-            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-            cr.set_font_size(11)
-            ext = cr.text_extents(text)
-            pad = 4.0
-            bw, bh = ext.width + 2 * pad, ext.height + 2 * pad
-            bx = max(0.0, x0)
-            by = max(0.0, y0 - bh - 2.0)
-            r, g, b = inst.color
-            cr.set_source_rgba(r * 0.6, g * 0.6, b * 0.6, 0.9)
-            cr.rectangle(bx, by, bw, bh)
-            cr.fill()
-            cr.set_source_rgba(1, 1, 1, 0.95)
-            cr.move_to(bx + pad - ext.x_bearing, by + pad - ext.y_bearing)
-            cr.show_text(text)
-            cr.restore()
+            try:
+                cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                cr.set_font_size(11)
+                ext = cr.text_extents(text)
+                pad = 4.0
+                bw, bh = ext.width + 2 * pad, ext.height + 2 * pad
+                bx = max(0.0, x0)
+                by = max(0.0, y0 - bh - 2.0)
+                r, g, b = inst.color
+                cr.set_source_rgba(r * 0.6, g * 0.6, b * 0.6, 0.9)
+                cr.rectangle(bx, by, bw, bh)
+                cr.fill()
+                cr.set_source_rgba(1, 1, 1, 0.95)
+                cr.move_to(bx + pad - ext.x_bearing, by + pad - ext.y_bearing)
+                cr.show_text(text)
+            except (TypeError, ValueError, cairo.Error):
+                # A label cairo will not take is no reason for the whole
+                # frame -- drawn every 90 ms while the ants march -- to fail.
+                cr.new_path()
+            finally:
+                cr.restore()
 
         def _draw_ants(self, cr, inst):
             """Black/white dashed outline, phase-animated: classic marching ants.
@@ -1582,7 +1683,12 @@ if GTK_AVAILABLE:
                         first = False
                     else:
                         cr.line_to(wx, wy)
-                cr.close_path()
+                # A traced loop ends one pixel from where it began; one cut
+                # off at the point budget does not, and closing it would draw
+                # a chord across the mask.
+                (fx, fy), (lx, ly) = poly[0], poly[-1]
+                if abs(fx - lx) <= 1.0 and abs(fy - ly) <= 1.0:
+                    cr.close_path()
             cr.set_dash([], 0)
             cr.set_source_rgba(0, 0, 0, 0.9)
             cr.stroke_preserve()
@@ -1827,7 +1933,7 @@ if GTK_AVAILABLE:
                 self.add_point(ix, iy, label)
                 return
 
-            inst = self.instance_at_widget(wx, wy)
+            inst = self._click_target(wx, wy)
             if button == 3:
                 if inst is not None:
                     self.set_instance_visible(inst.instance_id, not inst.visible)
@@ -1840,7 +1946,9 @@ if GTK_AVAILABLE:
             # dialog's checkbox shows and Apply uses.  It used to flip a
             # separate "selected" highlight that nothing else read, so
             # clicking an object on the canvas changed a border and not the
-            # list, and the two never agreed.
+            # list, and the two never agreed.  An unticked instance is only
+            # hit where no ticked one is (_click_target), so this includes as
+            # well as excludes.
             self._set_active(inst.instance_id, notify=True)
             self.set_instance_visible(inst.instance_id, not inst.visible, notify=True)
             self.queue_draw()

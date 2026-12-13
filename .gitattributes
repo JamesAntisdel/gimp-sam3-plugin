@@ -1,0 +1,19 @@
+# LF in every checkout, whatever core.autocrlf says: a CRLF checkout would put
+# "\r" after the entry script's shebang in the copies tools/dev_sync.py makes.
+* text=auto eol=lf
+
+# Never converted.
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.xcf binary
+*.zip binary
+*.gz binary
+*.whl binary
+*.exe binary
+*.pt binary
+*.pth binary
+*.safetensors binary

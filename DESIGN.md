@@ -307,8 +307,8 @@ for an install to fail. **The bootstrap flow is a design pillar.**
 
 1. First run detects no environment at `%LOCALAPPDATA%\sam3-gimp\`.
 2. The Setup dialog downloads `uv` (one exe, checked against its published SHA-256), creates a
-   venv with a pinned Python, installs PyTorch from the PyTorch wheel index (`torch==2.9.0`,
-   `torchvision==0.24.0`; CUDA 12.8, ROCm 6.4 or CPU builds, or PyPI on Apple Silicon), then
+   venv with a pinned Python, installs PyTorch from the PyTorch wheel index (`torch==2.13.0`,
+   `torchvision==0.28.0`; CUDA 13.0, ROCm 7.1 or CPU builds, or PyPI on Apple Silicon), then
    installs the daemon from the plug-in's own `_daemon` folder with its `[runtime]` extra
    (`transformers` pinned exactly) — live log + progress bar inside GIMP. Idempotent and
    resumable if GIMP is closed mid-install. The daemon is never installed by name: the `sam3d`

@@ -40,7 +40,9 @@ Policy, from ``DESIGN.md`` §7:
 * **Weights location.** ``HF_HOME`` is pinned under the project's base directory
   (``paths.hf_home()``) so the Doctor panel can show and clear a ~3.6 GB cache,
   and a local checkpoint directory is accepted as the escape hatch from the
-  gated-download flow.
+  gated-download flow.  A complete snapshot already in another hub cache
+  (``$HF_HUB_CACHE``, ``~/.cache/huggingface/hub``) is found too, and every
+  checkpoint is loaded by path -- see :func:`resolve_model_id`.
 """
 
 from __future__ import annotations
@@ -123,8 +125,12 @@ class TorchProbe:
     error: Optional[str] = None
     cuda_available: bool = False
     cuda_device_count: int = 0
+    #: Device 0's name and capability; the per-device lists below are what
+    #: the dtype policy reads for a device chosen as ``cuda:N``.
     cuda_device_name: Optional[str] = None
     cuda_capability: Optional[Tuple[int, int]] = None
+    cuda_device_names: List[str] = field(default_factory=list)
+    cuda_capabilities: List[Tuple[int, int]] = field(default_factory=list)
     bf16_supported: bool = False
     #: torch built against HIP (AMD ROCm).  Such a build reports its GPU as a
     #: "cuda" device with a gfx-derived capability tuple that means nothing
@@ -146,6 +152,8 @@ class TorchProbe:
             "cuda_device_name": self.cuda_device_name,
             "cuda_capability": (list(self.cuda_capability)
                                 if self.cuda_capability else None),
+            "cuda_device_names": list(self.cuda_device_names),
+            "cuda_capabilities": [list(cap) for cap in self.cuda_capabilities],
             "bf16_supported": self.bf16_supported,
             "hip": self.hip,
             "hip_version": self.hip_version,
@@ -192,6 +200,12 @@ def probe_torch(refresh: bool = False) -> TorchProbe:
                 probe.cuda_available = bool(torch.cuda.is_available())
                 if probe.cuda_available:
                     probe.cuda_device_count = int(torch.cuda.device_count())
+                    # Every device, not just 0: ``--device cuda:1`` must be
+                    # given the dtype *that* card supports.
+                    for index in range(probe.cuda_device_count):
+                        probe.cuda_device_names.append(str(torch.cuda.get_device_name(index)))
+                        cap = torch.cuda.get_device_capability(index)
+                        probe.cuda_capabilities.append((int(cap[0]), int(cap[1])))
                     probe.cuda_device_name = str(torch.cuda.get_device_name(0))
                     cap = torch.cuda.get_device_capability(0)
                     probe.cuda_capability = (int(cap[0]), int(cap[1]))
@@ -327,9 +341,10 @@ def select_dtype(device: str, preference: str = "auto",
         # *emulated* rather than native -- picking it there is a straight
         # performance loss over fp16 for no numerical gain.  Ampere (SM 8.0) is
         # where the hardware actually gained bf16, so gate on that and treat the
-        # probe as a veto for the odd build that reports no bf16 at all.
-        native_bf16 = (p.cuda_capability is not None
-                       and p.cuda_capability[0] >= 8)
+        # probe as a veto for the odd build that reports no bf16 at all.  The
+        # capability is the selected card's: ``cuda:1`` may not be device 0.
+        cap = _cuda_capability_for(p, device)
+        native_bf16 = cap is not None and cap[0] >= 8
         if native_bf16 and p.bf16_supported:
             return "bfloat16"
         return "float16"
@@ -338,6 +353,34 @@ def select_dtype(device: str, preference: str = "auto",
         # falls back to fp32 through ModelManager.run.
         return "float16"
     return "float32"
+
+
+def _cuda_index(device: Optional[str]) -> Optional[int]:
+    """``"cuda:1"`` -> 1; ``"cuda"`` -> 0, torch's current device unless
+    something changed it; anything that is not CUDA -> ``None``."""
+    kind, _, index = (device or "").strip().lower().partition(":")
+    if kind != "cuda":
+        return None
+    if not index:
+        return 0
+    try:
+        return int(index)
+    except ValueError:
+        return None
+
+
+def _cuda_capability_for(probe: TorchProbe, device: Optional[str]) -> Optional[Tuple[int, int]]:
+    """The compute capability of the CUDA device ``device`` names.
+
+    A probe without the per-device list (one built by hand) has only device
+    0's, which is then the best answer there is.
+    """
+    if not probe.cuda_capabilities:
+        return probe.cuda_capability
+    index = _cuda_index(device)
+    if index is None or not 0 <= index < len(probe.cuda_capabilities):
+        return None
+    return probe.cuda_capabilities[index]
 
 
 def resolve_torch_dtype(name: str) -> Any:
@@ -373,18 +416,99 @@ def configure_hf_env(environ: Optional[Dict[str, str]] = None) -> Dict[str, str]
     return applied
 
 
-def _hf_cache_roots() -> List[str]:
-    roots = [str(paths.hf_home())]
-    for key in ("HF_HOME", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE"):
+#: A loadable checkpoint has one file of each group -- the model config, the
+#: processor config (``preprocessor_config.json`` in older layouts) and the
+#: tokenizer -- and at least one ``*.safetensors``.  A download that stopped
+#: after the weights is not one: loading it would fail on every request.
+CHECKPOINT_FILES = (("config.json",),
+                    ("processor_config.json", "preprocessor_config.json"),
+                    ("tokenizer.json", "tokenizer_config.json"))
+
+
+def _is_complete_checkpoint(path: str) -> bool:
+    """Does ``path`` hold a loadable checkpoint (:data:`CHECKPOINT_FILES`)?
+
+    ``os.path.isfile`` follows the symlinks a hub snapshot is made of, so a
+    snapshot whose blob never finished downloading -- the link dangles while
+    the blob is still ``<sha>.incomplete`` -- does not count.
+    """
+    try:
+        if not all(any(os.path.isfile(os.path.join(path, name)) for name in group)
+                   for group in CHECKPOINT_FILES):
+            return False
+        for name in os.listdir(path):
+            if name.endswith(".safetensors") and os.path.isfile(os.path.join(path, name)):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _hub_cache_roots() -> List[str]:
+    """``huggingface_hub`` cache directories, in the order they are searched.
+
+    ``$HF_HUB_CACHE``, the legacy ``$HUGGINGFACE_HUB_CACHE``, the effective
+    ``HF_HOME``'s ``hub`` (the user's ``$HF_HOME``, else the project's
+    ``<base>/hf``), then the library default ``~/.cache/huggingface/hub``.
+    ``TRANSFORMERS_CACHE`` is not one: transformers v5 no longer reads it.
+    """
+    roots: List[str] = []
+    for key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
         value = os.environ.get(key)
         if value:
-            roots.append(value)
-    roots.append(os.path.join(os.path.expanduser("~"), ".cache", "huggingface"))
+            roots.append(os.path.expanduser(value))
+    hf_home = os.environ.get("HF_HOME") or str(paths.hf_home())
+    roots.append(os.path.join(os.path.expanduser(hf_home), "hub"))
+    roots.append(os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub"))
     seen: List[str] = []
     for root in roots:
         if root and root not in seen:
             seen.append(root)
     return seen
+
+
+def _hub_snapshot(root: str, model_id: str) -> Optional[str]:
+    """The snapshot of ``model_id`` under one hub cache ``root``, or ``None``.
+
+    The revision ``refs/main`` names, if that snapshot is complete; otherwise
+    the newest complete one under ``snapshots/``.
+    """
+    repo = os.path.join(root, "models--" + model_id.replace("/", "--"))
+    snapshots = os.path.join(repo, "snapshots")
+    try:
+        with open(os.path.join(repo, "refs", "main"), "r", encoding="utf-8") as fh:
+            ref = fh.read().strip()
+    except (OSError, ValueError):
+        ref = ""
+    if ref and ref == os.path.basename(ref) and ref not in (".", ".."):
+        candidate = os.path.join(snapshots, ref)
+        if _is_complete_checkpoint(candidate):
+            return candidate
+    try:
+        names = os.listdir(snapshots)
+    except OSError:
+        return None
+    newest: Optional[Tuple[float, str]] = None
+    for name in names:
+        candidate = os.path.join(snapshots, name)
+        if not _is_complete_checkpoint(candidate):
+            continue
+        try:
+            key = (os.path.getmtime(candidate), candidate)
+        except OSError:
+            continue
+        if newest is None or key > newest:
+            newest = key
+    return newest[1] if newest else None
+
+
+def _hub_checkpoint(model_id: str = DEFAULT_MODEL_ID) -> Optional[str]:
+    """The first complete hub snapshot of ``model_id``, as a directory."""
+    for root in _hub_cache_roots():
+        found = _hub_snapshot(root, model_id)
+        if found:
+            return found
+    return None
 
 
 def _recorded_checkpoint() -> Optional[str]:
@@ -397,17 +521,8 @@ def _recorded_checkpoint() -> Optional[str]:
     return None
 
 
-def local_checkpoint(model_id: str = DEFAULT_MODEL_ID) -> Optional[str]:
-    """A user-supplied local weights directory, or ``None``.
-
-    Looked for at ``$SAM3_WEIGHTS_DIR`` first, then at the directory the
-    plug-in's Setup recorded in ``<base>/weights.json`` (a folder the user
-    pointed it at, or a converted ``sam3.pt``), then at
-    ``<base>/models/<last path component of model_id>``, ``<base>/models/
-    <org>--<name>`` and ``<base>/models``.  A directory only counts when it
-    holds a ``config.json``, which is the cheapest reliable "this is really a
-    checkpoint" test.
-    """
+def _local_candidates(model_id: str) -> List[str]:
+    """User-supplied checkpoint locations, in order of precedence."""
     candidates: List[str] = []
     env = os.environ.get(ENV_WEIGHTS_DIR)
     if env:
@@ -419,39 +534,66 @@ def local_checkpoint(model_id: str = DEFAULT_MODEL_ID) -> Optional[str]:
     candidates.append(str(paths.models_dir() / leaf))
     candidates.append(str(paths.models_dir() / model_id.replace("/", "--")))
     candidates.append(str(paths.models_dir()))
-    for path in candidates:
+    return candidates
+
+
+def local_checkpoint(model_id: str = DEFAULT_MODEL_ID) -> Optional[str]:
+    """A user-supplied local weights directory, or ``None``.
+
+    Looked for at ``$SAM3_WEIGHTS_DIR`` first, then at the directory the
+    plug-in's Setup recorded in ``<base>/weights.json`` (a folder the user
+    pointed it at, or a converted ``sam3.pt``), then at
+    ``<base>/models/<last path component of model_id>``, ``<base>/models/
+    <org>--<name>`` and ``<base>/models``.  A directory only counts when it
+    is a complete checkpoint -- ``config.json`` plus ``*.safetensors``
+    weights, see :func:`_is_complete_checkpoint`.
+    """
+    for path in _local_candidates(model_id):
+        if _is_complete_checkpoint(path):
+            return path
+    return None
+
+
+def _bin_only_checkpoint(model_id: str = DEFAULT_MODEL_ID) -> Optional[str]:
+    """A local candidate that would be a checkpoint but for holding only
+    PyTorch ``.bin`` weights -- which are never loaded (pickle) -- or ``None``."""
+    for path in _local_candidates(model_id):
         try:
-            if os.path.isdir(path) and os.path.isfile(os.path.join(path, "config.json")):
-                return path
+            if not os.path.isfile(os.path.join(path, "config.json")):
+                continue
+            names = os.listdir(path)
         except OSError:
             continue
+        if (any(n.endswith(".bin") for n in names)
+                and not any(n.endswith(".safetensors") for n in names)):
+            return path
     return None
+
+
+def _find_checkpoint(model_id: str) -> Optional[str]:
+    return local_checkpoint(model_id) or _hub_checkpoint(model_id)
 
 
 def weights_available(model_id: str = DEFAULT_MODEL_ID) -> bool:
     """Is the checkpoint on disk?  **Never touches the network.**
 
+    True exactly when :func:`resolve_model_id` answers with a directory.
     ``GET /hello`` reports this on the critical path of every plug-in
     invocation, so it must stay a handful of ``stat`` calls.
     """
-    if local_checkpoint(model_id):
-        return True
-    marker = "models--" + model_id.replace("/", "--")
-    for root in _hf_cache_roots():
-        for sub in (marker, os.path.join("hub", marker)):
-            candidate = os.path.join(root, sub)
-            try:
-                if os.path.isdir(candidate) and os.listdir(candidate):
-                    return True
-            except OSError:
-                continue
-    return False
+    return _find_checkpoint(model_id) is not None
 
 
 def resolve_model_id(model_id: str = DEFAULT_MODEL_ID) -> str:
-    """The string to hand ``from_pretrained``: a local directory when one
-    exists, otherwise the hub id."""
-    return local_checkpoint(model_id) or model_id
+    """The string to hand ``from_pretrained``.
+
+    The first complete checkpoint directory found -- a local one
+    (:func:`local_checkpoint`), else a hub cache snapshot, searched in the
+    order of :func:`_hub_cache_roots` -- or the hub id when there is none.  A
+    snapshot is handed over as a path, so it loads whatever ``HF_HOME`` the
+    daemon pinned: a copy in ``~/.cache/huggingface`` is used where it is.
+    """
+    return _find_checkpoint(model_id) or model_id
 
 
 # --------------------------------------------------------------------------- #
@@ -508,6 +650,11 @@ class ModelManager:
         # Never silent: without a logger a minute-long cold start leaves no
         # trace at all and looks like a hang.
         self._log = logger if logger is not None else logging.getLogger("sam3gimpd.modelmgr")
+        endpoint = os.environ.get("HF_ENDPOINT")
+        if endpoint:
+            # huggingface_hub honours it silently; say where downloads go.
+            self._warn("HF_ENDPOINT is set: hub downloads and lookups go to %s, "
+                       "not huggingface.co", endpoint)
         self._state_lock = threading.Lock()
         self._load_locks = {half: threading.Lock() for half in _HALVES}
         self._loaded: Dict[str, _Loaded] = {}
@@ -591,6 +738,11 @@ class ModelManager:
         if weights is None:
             weights = weights_available(self.model_id)
         if not weights:
+            legacy = _bin_only_checkpoint(self.model_id)
+            if legacy:
+                return False, ("the checkpoint at %s has only PyTorch .bin weights; "
+                               "sam3gimpd loads safetensors only, so point it at a folder "
+                               "with the .safetensors files" % legacy)
             return False, ("the SAM 3 checkpoint is not present locally; it is gated, "
                            "so accept the licence and run `sam3gimpd download`")
         return True, None
@@ -617,14 +769,15 @@ class ModelManager:
             self._resolve_policy(probe)
         loaded = self._loaded
         local = local_checkpoint(self.model_id)
-        weights = weights_available(self.model_id)
+        found = local or _hub_checkpoint(self.model_id)
+        weights = found is not None
         if probe is not None:
             ok, reason = self._availability(probe, weights)
         else:
             ok, reason = None, None
         d: Dict[str, Any] = {
             "model_id": self.model_id,
-            "resolved_model_id": local or self.model_id,
+            "resolved_model_id": found or self.model_id,
             "local_checkpoint": local,
             "device": self._device or "auto",
             "device_preference": self._device_pref,
@@ -639,9 +792,16 @@ class ModelManager:
             "unavailable_reason": reason,
             "last_error": self._last_error,
             "hf_home": os.environ.get("HF_HOME", str(paths.hf_home())),
+            "hf_endpoint": os.environ.get("HF_ENDPOINT") or None,
         }
         if probe is not None:
             d.update(probe.to_dict())
+            index = _cuda_index(self._device)
+            if index is not None and 0 <= index < len(probe.cuda_capabilities):
+                # The card in use, which ``cuda:N`` makes other than device 0.
+                d["cuda_capability"] = list(probe.cuda_capabilities[index])
+                if index < len(probe.cuda_device_names):
+                    d["cuda_device_name"] = probe.cuda_device_names[index]
             if loaded:
                 memory = self.memory()
                 for key in ("vram_total", "vram_free", "vram_reserved",
@@ -746,13 +906,23 @@ class ModelManager:
                  "transformers_version": probe_torch().transformers_version})
 
         kwargs: Dict[str, Any] = {"local_files_only": bool(offline)}
+        # Weights only from safetensors: a .bin checkpoint is a pickle, and
+        # unpickling one runs whatever code it carries.
+        model_kwargs: Dict[str, Any] = dict(kwargs, use_safetensors=True)
         torch_dtype = resolve_torch_dtype(dtype_name)
         try:
-            model = model_cls.from_pretrained(source, dtype=torch_dtype, **kwargs)
-        except TypeError:
-            # transformers <5 spells it `torch_dtype`; keep both spellings
-            # working rather than pinning behaviour to one point release.
-            model = model_cls.from_pretrained(source, torch_dtype=torch_dtype, **kwargs)
+            try:
+                model = model_cls.from_pretrained(source, dtype=torch_dtype, **model_kwargs)
+            except TypeError as exc:
+                # transformers <5 spells it `torch_dtype`; keep both spellings
+                # working rather than pinning behaviour to one point release.
+                # Only a refusal of that keyword earns the retry: any other
+                # TypeError is the load itself failing, and loading the whole
+                # checkpoint a second time would only fail again.
+                if "'dtype'" not in str(exc):
+                    raise
+                model = model_cls.from_pretrained(source, torch_dtype=torch_dtype,
+                                                  **model_kwargs)
         except Exception as exc:
             self._last_error = "%s: %s" % (type(exc).__name__, exc)
             raise ApiError(ErrorCode.MODEL_LOAD_FAILED,
@@ -854,12 +1024,13 @@ class ModelManager:
         feed it tensors from the failed attempt: the engines stamp each cached
         encoding with :attr:`dtype` and re-encode one that no longer matches.
 
-        float32 is committed only once the float32 model has loaded.  If that
-        load fails -- float32 needs twice the memory, so out-of-memory is the
-        likely reason -- the manager stays in half precision with nothing
-        resident and the next request starts afresh.  Once committed, float32
-        stays for the life of the process, so the retry can never loop, and
-        ``/status`` reports ``fp32_fallback``.
+        float32 is committed only once the float32 attempt has succeeded.  If
+        the float32 load fails -- float32 needs twice the memory, so
+        out-of-memory is the likely reason -- or the float32 attempt fails too,
+        in which case precision was not the problem, the manager goes back to
+        half precision with nothing resident and the next request starts
+        afresh.  Once committed, float32 stays for the life of the process, so
+        the retry can never loop, and ``/status`` reports ``fp32_fallback``.
         """
         model, processor = self.load(half)
         try:
@@ -882,10 +1053,27 @@ class ModelManager:
             self._warn("float32 reload of %s failed (%s: %s); staying in %s",
                        half, type(exc).__name__, exc, failed)
             raise
+        # The engines read ``dtype`` to cast inputs and to stamp encodings, so
+        # it must say float32 while the retry runs -- but it is only *kept*
+        # if the retry succeeds.
         with self._state_lock:
             self._dtype = "float32"
-            self._fp32_fallback = True
-        return fn(entry.model, entry.processor)
+        failure: Optional[BaseException] = None
+        try:
+            result = fn(entry.model, entry.processor)
+        except Exception as exc:  # noqa: BLE001 -- re-raised below
+            failure = exc
+        if failure is None:
+            with self._state_lock:
+                self._fp32_fallback = True
+            return result
+        del entry
+        with self._state_lock:
+            self._dtype = failed
+        self.unload()
+        self._warn("float32 did not help %s either (%s: %s); back to %s",
+                   half, type(failure).__name__, failure, failed)
+        raise failure
 
     # -- logging ----------------------------------------------------------- #
     def _info(self, msg: str, *args: Any) -> None:

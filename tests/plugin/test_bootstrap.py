@@ -341,10 +341,10 @@ class TestAcceleratorDetection:
         assert bs.torch_extra_for("rocm") == "rocm"
 
     def test_index_urls_match_pyproject_comments(self):
-        assert bs.torch_index_url("cuda") == "https://download.pytorch.org/whl/cu128"
+        assert bs.torch_index_url("cuda") == "https://download.pytorch.org/whl/cu130"
         assert bs.torch_index_url("cpu") == "https://download.pytorch.org/whl/cpu"
         assert bs.torch_index_url("mps") is None
-        assert bs.torch_index_url("rocm") == "https://download.pytorch.org/whl/rocm6.4"
+        assert bs.torch_index_url("rocm") == "https://download.pytorch.org/whl/rocm7.1"
 
     def test_every_accelerator_kind_is_an_extra_in_pyproject(self):
         """The Advanced combo offers ACCELERATOR_KINDS; each must resolve to a
@@ -423,9 +423,9 @@ class TestRocmDetection:
             accelerator=bs.Accelerator("rocm", "test"), platform_name="Linux", machine="x86_64",
         )
         assert plan.extra == "rocm"
-        assert plan.index_url == "https://download.pytorch.org/whl/rocm6.4"
+        assert plan.index_url == "https://download.pytorch.org/whl/rocm7.1"
         torch = plan.step("torch").argv
-        assert torch[torch.index("--index-url") + 1] == "https://download.pytorch.org/whl/rocm6.4"
+        assert torch[torch.index("--index-url") + 1] == "https://download.pytorch.org/whl/rocm7.1"
         assert "--extra-index-url" not in torch and "--index-strategy" not in torch
         assert any(a.endswith("[runtime]") for a in plan.step("sam3gimpd").argv)
 
@@ -456,7 +456,7 @@ class TestPlatformBlockers:
 
 
 class TestDriverWarning:
-    """cu128 wheels need a 2023-or-newer driver; say so before the 3 GB download."""
+    """cu130 wheels need driver 580 or newer; say so before the 3 GB download."""
 
     def test_driver_version_is_read_from_nvidia_smi(self):
         runner = FakeRunner({"nvidia-smi": (0, ["576.02"])})
@@ -476,8 +476,8 @@ class TestDriverWarning:
         assert ok and detail["driver_version"] == "456.71"
 
     @pytest.mark.parametrize("platform,driver,warns", [
-        ("windows", "456.71", True), ("windows", "528.33", False), ("windows", "576.02", False),
-        ("linux", "470.199", True), ("linux", "525.60", False), ("linux", "550.54.14", False),
+        ("windows", "456.71", True), ("windows", "580.88", False), ("windows", "591.44", False),
+        ("linux", "470.199", True), ("linux", "580.65.06", False), ("linux", "590.48.01", False),
     ])
     def test_old_drivers_warn(self, platform, driver, warns):
         accel = bs.Accelerator("cuda", "t", {"driver_version": driver, "platform": platform})
@@ -630,6 +630,8 @@ class TestPaths:
         ckpt = tmp_path / "ckpt"
         ckpt.mkdir()
         (ckpt / "config.json").write_text("{}")
+        (ckpt / "processor_config.json").write_text("{}")
+        (ckpt / "tokenizer.json").write_text("{}")
         (ckpt / "model.safetensors").write_bytes(b"")
         bs.save_state(bs.InstallState(fingerprint="x"))
         bs.set_local_weights(str(ckpt))
@@ -734,7 +736,7 @@ def _daemon_args(argv):
 class TestCommandConstruction:
     def test_venv_command_pins_python_and_allows_download(self):
         argv = bs.uv_venv_command("/t/uv", "/b/venv", "3.11")
-        assert argv == ["/t/uv", "venv", "--clear", "--python", "3.11",
+        assert argv == ["/t/uv", "venv", "--no-config", "--clear", "--python", "3.11",
                         "--python-preference", "managed", "/b/venv"]
 
     def test_venv_command_replaces_a_broken_venv(self):
@@ -747,10 +749,10 @@ class TestCommandConstruction:
         argv = bs.torch_install_command("/t/uv", "/b/venv/bin/python",
                                         index_url=bs.torch_index_url("cuda"))
         assert argv == [
-            "/t/uv", "pip", "install", "--python", "/b/venv/bin/python",
-            "--index-url", "https://download.pytorch.org/whl/cu128",
+            "/t/uv", "pip", "install", "--python", "/b/venv/bin/python", "--no-config",
+            "--index-url", "https://download.pytorch.org/whl/cu130",
             "--reinstall-package", "torch", "--reinstall-package", "torchvision",
-            "torch==2.9.0", "torchvision==0.24.0",
+            "torch==2.13.0", "torchvision==0.28.0",
         ]
 
     @pytest.mark.parametrize("extra", ["cuda", "rocm", "cpu", "mps"])
@@ -799,7 +801,7 @@ class TestCommandConstruction:
     def test_install_command_is_the_runtime_extra_from_a_path(self):
         argv = bs.uv_install_command("/t/uv", "/b/venv/bin/python", source="/src/daemon")
         assert argv == ["/t/uv", "pip", "install", "--python", "/b/venv/bin/python",
-                        "/src/daemon[runtime]"]
+                        "--no-config", "/src/daemon[runtime]"]
 
     def test_install_command_defaults_to_the_bundled_daemon_path(self):
         """Never a bare requirement name -- ``sam3d`` on PyPI is someone else's
@@ -898,8 +900,8 @@ class TestInstallPlan:
     def test_plan_uses_the_detected_accelerator(self, sam3_home):
         plan = bs.build_install_plan(accelerator=bs.Accelerator("cuda", "rtx"), env={})
         assert plan.extra == "cuda"
-        assert plan.index_url == "https://download.pytorch.org/whl/cu128"
-        assert "https://download.pytorch.org/whl/cu128" in plan.step("torch").argv
+        assert plan.index_url == "https://download.pytorch.org/whl/cu130"
+        assert "https://download.pytorch.org/whl/cu130" in plan.step("torch").argv
         assert bs.daemon_source() + "[runtime]" in plan.step("sam3gimpd").argv
 
     def test_plan_points_every_command_at_our_base_dir(self, sam3_home):
@@ -1025,8 +1027,8 @@ class TestResumability:
         outcome = bs.Installer(cuda, runner=runner2, downloader=FakeDownloader({})).run()
         assert outcome.ok and outcome.completed == ["torch", "verify"]
         torch = runner2.argvs[0]
-        assert torch[torch.index("--index-url") + 1] == "https://download.pytorch.org/whl/cu128"
-        # 2.9.0+cpu satisfies torch==2.9.0: without this uv would keep it.
+        assert torch[torch.index("--index-url") + 1] == "https://download.pytorch.org/whl/cu130"
+        # 2.13.0+cpu satisfies torch==2.13.0: without this uv would keep it.
         assert torch[torch.index("--reinstall-package") + 1] == "torch"
         assert bs.installed_torch_extra() == "cuda"
 
@@ -1113,7 +1115,7 @@ class TestInstaller:
         assert outcome.completed == ["uv", "venv", "torch", "sam3gimpd", "verify"]
         assert runner.argvs[0] == bs.uv_venv_command(bs.uv_binary(), bs.venv_root(), "3.11")
         assert runner.argvs[1] == bs.torch_install_command(
-            bs.uv_binary(), bs.venv_python(), index_url="https://download.pytorch.org/whl/cu128")
+            bs.uv_binary(), bs.venv_python(), index_url="https://download.pytorch.org/whl/cu130")
         assert runner.argvs[2] == bs.uv_install_command(bs.uv_binary(), bs.venv_python())
         assert runner.argvs[3] == bs.verify_command(bs.venv_python())
         assert outcome.verify == {"sam3d_version": "0.1.0", "torch": "2.9.0"}
@@ -1539,6 +1541,8 @@ class TestLocalWeights:
         d = tmp_path / "sam3"
         d.mkdir()
         (d / "config.json").write_text("{}")
+        (d / "processor_config.json").write_text("{}")
+        (d / "tokenizer.json").write_text("{}")
         (d / "model.safetensors").write_bytes(b"\x00" * 16)
         return d
 
@@ -1559,10 +1563,21 @@ class TestLocalWeights:
         r = bs.inspect_local_weights(str(d))
         assert not r["ok"] and "config.json" in r["message"]
 
+    def test_weights_without_the_processor_files_are_explained(self, tmp_path):
+        d = tmp_path / "partial"
+        d.mkdir()
+        (d / "config.json").write_text("{}")
+        (d / "model.safetensors").write_bytes(b"\x00")
+        r = bs.inspect_local_weights(str(d))
+        assert not r["ok"]
+        assert "processor_config.json" in r["message"] and "tokenizer.json" in r["message"]
+
     def test_config_without_weights_is_explained(self, tmp_path):
         d = tmp_path / "half2"
         d.mkdir()
         (d / "config.json").write_text("{}")
+        (d / "processor_config.json").write_text("{}")
+        (d / "tokenizer.json").write_text("{}")
         r = bs.inspect_local_weights(str(d))
         assert not r["ok"] and "weight file" in r["message"]
 
@@ -1600,6 +1615,8 @@ class TestLocalWeights:
 
         (revision / "model.safetensors").write_bytes(b"")
         (revision / "config.json").write_text("{}")
+        (revision / "processor_config.json").write_text("{}")
+        (revision / "tokenizer.json").write_text("{}")
         assert bs.weights_present()
 
 
@@ -2574,6 +2591,8 @@ class TestOriginalCheckpointConversion:
     def test_a_real_hf_folder_is_still_accepted(self, tmp_path):
         (tmp_path / "model.safetensors").write_bytes(b"")
         (tmp_path / "config.json").write_text("{}")
+        (tmp_path / "processor_config.json").write_text("{}")
+        (tmp_path / "tokenizer.json").write_text("{}")
         assert bs.inspect_local_weights(str(tmp_path))["ok"]
 
     def test_conversion_command_shape(self):
@@ -2959,7 +2978,8 @@ class TestWeightsPresenceIsNotJustADirectory:
 
     def test_a_real_checkpoint_counts(self, sam3_home, tmp_path, monkeypatch):
         self._hub(tmp_path, monkeypatch,
-                  {"model.safetensors": "", "config.json": "{}"})
+                  {"model.safetensors": "", "config.json": "{}",
+                   "processor_config.json": "{}", "tokenizer.json": "{}"})
         assert bs.weights_present()
 
     def test_any_revision_counts(self, sam3_home, tmp_path, monkeypatch):
@@ -2969,6 +2989,8 @@ class TestWeightsPresenceIsNotJustADirectory:
         (base / "new").mkdir(parents=True)
         (base / "new" / "model.safetensors").write_bytes(b"")
         (base / "new" / "config.json").write_text("{}")
+        (base / "new" / "processor_config.json").write_text("{}")
+        (base / "new" / "tokenizer.json").write_text("{}")
         monkeypatch.setenv("HF_HOME", str(tmp_path))
         assert bs.weights_present()
 
@@ -2977,6 +2999,8 @@ class TestWeightsPresenceIsNotJustADirectory:
         folder.mkdir()
         (folder / "model.safetensors").write_bytes(b"")
         (folder / "config.json").write_text("{}")
+        (folder / "processor_config.json").write_text("{}")
+        (folder / "tokenizer.json").write_text("{}")
         bs.set_local_weights(str(folder))
         assert bs.weights_present()
 

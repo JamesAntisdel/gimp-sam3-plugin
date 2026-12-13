@@ -48,8 +48,8 @@ GATED_URL = "https://huggingface.co/facebook/sam3"
 INSTALL_HINT = (
     "  Install torch from the PyTorch index, then the daemon from its directory\n"
     "  (plugin/sam3_gimp/_daemon) with its runtime extra, e.g.:\n"
-    "      pip install torch==2.9.0 torchvision==0.24.0 \\\n"
-    "          --index-url https://download.pytorch.org/whl/cpu   (or cu128 / rocm6.4)\n"
+    "      pip install torch==2.13.0 torchvision==0.28.0 \\\n"
+    "          --index-url https://download.pytorch.org/whl/cpu   (or cu130 / rocm7.1)\n"
     "      pip install './plugin/sam3_gimp/_daemon[runtime]'\n"
     "  The plug-in's Setup dialog does both for you.\n")
 
@@ -83,14 +83,14 @@ def _open_private(path: str, mode: str, encoding: Optional[str] = None,
 
 
 class PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
-    """A size-capped, user-only log that shares its file with our own stderr.
+    """A size-capped, user-only log.
 
-    The launcher points the detached daemon's stdout/stderr at the same
-    ``sam3gimpd.log``, so rotation *copies* the file aside and truncates it in
-    place rather than renaming it: a rename would leave that inherited handle
-    writing into ``.1`` forever -- and on Windows, where an open file cannot
-    be renamed, fail on every record.  Both writers append, so both carry on
-    at the new end.
+    Its only long-lived writer is this handler: the launcher sends the
+    detached daemon's stdout/stderr to ``logs/sam3gimpd.stdio.log`` and only
+    appends a one-line spawn banner here before the daemon starts.  Rotation
+    still *copies* the file aside and truncates it in place rather than
+    renaming it, because on Windows a file another process holds open (an
+    earlier daemon, an editor tailing the log) cannot be renamed.
     """
 
     def _open(self):  # noqa: D102
@@ -117,10 +117,10 @@ def setup_logging(level: str = "info", log_file: Optional[str] = None,
                   stderr: bool = True) -> Optional[str]:
     """Log to ``<base>/logs/sam3gimpd.log`` and (optionally) stderr.
 
-    The detached daemon's stdout/stderr are already redirected to that file by
-    the launcher; the explicit file handler means the log is complete even when
-    the daemon is started by hand.  The file is user-only and rotates at
-    :data:`LOG_MAX_BYTES`.  The bearer token is never logged (§2).
+    This handler writes that file whether the daemon was spawned by the
+    plug-in or started by hand; a spawned daemon's raw stdout/stderr go to
+    ``logs/sam3gimpd.stdio.log`` instead.  The file is user-only and rotates
+    at :data:`LOG_MAX_BYTES`.  The bearer token is never logged (§2).
     """
     root = logging.getLogger("sam3gimpd")
     root.setLevel(getattr(logging, str(level).upper(), logging.INFO))
@@ -240,7 +240,7 @@ def resolve_engine(stub: bool, device: str = "auto") -> Any:
     raise SystemExit(
         "sam3gimpd: no torch engine is available in this environment.\n"
         + INSTALL_HINT +
-        "  Fetch the gated weights:  sam3gimpd download --token <hf_token>\n"
+        "  Fetch the gated weights:  sam3gimpd download   (with your token in HF_TOKEN)\n"
         "  Or run the fake engine:   sam3gimpd serve --stub")
 
 
@@ -409,10 +409,19 @@ def _weights_present() -> bool:
 
 
 def _query_running_daemon(timeout: float = 3.0) -> Optional[Dict[str, Any]]:
-    """``GET /status`` on the daemon named by ``runtime.json``, if it is alive."""
+    """``GET /status`` on the daemon named by ``runtime.json``, if it is alive.
+
+    A live pid is not enough: a stale file names a port anything may hold by
+    now.  ``/hello`` must first answer a fresh nonce with the
+    ``identity_proof`` only the daemon that wrote ``runtime.json`` can compute
+    (``API.md`` §2); a daemon that cannot is reported as such, not as healthy.
+    """
+    import hmac  # noqa: PLC0415
     import http.client  # noqa: PLC0415
+    import secrets  # noqa: PLC0415
 
     from .server import pid_alive  # noqa: PLC0415
+    from .types import IDENTITY_PROOF_KEY, NONCE_HEADER, identity_proof  # noqa: PLC0415
 
     info = paths.read_json(paths.runtime_file())
     if not isinstance(info, dict):
@@ -420,21 +429,45 @@ def _query_running_daemon(timeout: float = 3.0) -> Optional[Dict[str, Any]]:
     for key in ("port", "token", "pid"):
         if key not in info:
             return None
+    public = {k: v for k, v in info.items() if k not in ("token", "proof_key")}
     if not pid_alive(int(info["pid"])):
         return {"reachable": False, "reason": "pid %s is not running" % info["pid"],
-                "runtime": {k: v for k, v in info.items() if k != "token"}}
+                "runtime": public}
     host = str(info.get("host") or "127.0.0.1")
     # A wildcard bind is where the daemon listens, not an address to dial.
     host = {"0.0.0.0": "127.0.0.1", "::": "::1", "[::]": "::1"}.get(host, host)
-    conn = http.client.HTTPConnection(host, int(info["port"]), timeout=timeout)
+    port = int(info["port"])
+    proof_key = info.get("proof_key")
+    auth = {"Authorization": "Bearer " + str(info["token"])}
+    nonce = secrets.token_urlsafe(24)
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
-        conn.request("GET", "/status",
-                     headers={"Authorization": "Bearer " + str(info["token"])})
+        conn.request("GET", "/hello", headers=dict(auth, **{NONCE_HEADER: nonce}))
         response = conn.getresponse()
         body = response.read()
         if response.status != 200:
             return {"reachable": False, "reason": "HTTP %d" % response.status}
-        return {"reachable": True, "status": json.loads(body.decode("utf-8"))}
+        if not isinstance(proof_key, str) or not proof_key:
+            return {"reachable": False, "identity": "unverified", "runtime": public,
+                    "reason": "runtime.json has no proof_key, so the process on port %d "
+                              "cannot prove it is the daemon that wrote it (a daemon "
+                              "older than this one?  Restart it)" % port}
+        proof = json.loads(body.decode("utf-8")).get(IDENTITY_PROOF_KEY)
+        if not isinstance(proof, str) or not hmac.compare_digest(
+                proof.encode("utf-8", "replace"),
+                identity_proof(proof_key, nonce).encode("ascii")):
+            return {"reachable": False, "identity": "mismatch", "runtime": public,
+                    "reason": "identity proof %s: the process on port %d is not the "
+                              "daemon runtime.json names"
+                              % ("wrong" if isinstance(proof, str) else "missing", port)}
+        conn.request("GET", "/status", headers=auth)
+        response = conn.getresponse()
+        body = response.read()
+        if response.status != 200:
+            return {"reachable": False, "identity": "verified",
+                    "reason": "HTTP %d" % response.status}
+        return {"reachable": True, "identity": "verified",
+                "status": json.loads(body.decode("utf-8"))}
     except Exception as exc:  # noqa: BLE001
         return {"reachable": False, "reason": "%s: %s" % (type(exc).__name__, exc)}
     finally:
@@ -466,6 +499,11 @@ def cmd_download(args: argparse.Namespace) -> int:
 
     The gated repo is the main onboarding failure (``DESIGN.md`` §8), so the
     403 path prints instructions rather than a traceback.
+
+    The token comes from ``HF_TOKEN`` (or ``HUGGING_FACE_HUB_TOKEN``) or from
+    standard input with ``--token-stdin``.  ``--token`` still works, but a
+    command line is readable by every user on the machine in the process
+    list and lands in shell history, so it is warned about.
     """
     os.environ.setdefault("HF_HOME", str(paths.hf_home()))
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
@@ -479,7 +517,19 @@ def cmd_download(args: argparse.Namespace) -> int:
             "  or just:  pip install huggingface_hub\n")
         return 2
 
-    token = args.token or os.environ.get("HF_TOKEN") or os.environ.get(
+    token = None
+    if args.token_stdin:
+        token = sys.stdin.readline().strip()
+        if not token:
+            sys.stderr.write("sam3gimpd: --token-stdin read no token from standard input\n")
+            return 2
+    elif args.token:
+        sys.stderr.write(
+            "sam3gimpd: warning: --token puts the token on the command line, where other "
+            "users can read it in the process list and your shell keeps it in its history. "
+            "Set HF_TOKEN in the environment or pipe it to --token-stdin instead.\n")
+        token = args.token
+    token = token or os.environ.get("HF_TOKEN") or os.environ.get(
         "HUGGING_FACE_HUB_TOKEN")
     target = args.local_dir or None
     sys.stderr.write("sam3gimpd: downloading %s into %s ...\n"
@@ -498,7 +548,9 @@ def cmd_download(args: argparse.Namespace) -> int:
                 "  1. Sign in and accept Meta's terms at\n"
                 "       %s\n"
                 "  2. Create a read token at https://huggingface.co/settings/tokens\n"
-                "  3. Re-run:  sam3gimpd download --token hf_xxx\n"
+                "  3. Re-run with the token in the HF_TOKEN environment variable, or\n"
+                "     piped to:  sam3gimpd download --token-stdin\n"
+                "     (not --token: other users can read a command line)\n"
                 "  Already downloaded them by hand?  Point the daemon at them with\n"
                 "       %s\n\n"
                 "  (underlying error: %s: %s)\n"
@@ -576,7 +628,11 @@ def build_parser() -> argparse.ArgumentParser:
     download.add_argument("--repo-id", default=DEFAULT_REPO_ID)
     download.add_argument("--revision", default=None)
     download.add_argument("--token", default=None,
-                          help="HuggingFace read token (or set HF_TOKEN)")
+                          help="HuggingFace read token.  Discouraged: other users can "
+                               "read a command line; set HF_TOKEN or use --token-stdin")
+    download.add_argument("--token-stdin", action="store_true",
+                          help="read the HuggingFace token from the first line of "
+                               "standard input")
     download.add_argument("--local-dir", default=None,
                           help="download into this directory instead of HF_HOME")
     download.set_defaults(func=cmd_download)

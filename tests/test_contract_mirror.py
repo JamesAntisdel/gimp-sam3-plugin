@@ -449,3 +449,151 @@ def test_the_interpreter_gate_matches_the_daemons_requires_python():
     assert bs.MIN_INTERPRETER == (int(floor.group(1)), int(floor.group(2))), (
         "bootstrap.MIN_INTERPRETER %r does not match requires-python %r"
         % (bs.MIN_INTERPRETER, spec))
+
+
+# =========================================================================== #
+# the identity proof (§2) -- the key never travels, so both halves must agree
+# =========================================================================== #
+def test_the_identity_proof_matches():
+    import secrets
+
+    assert C.IDENTITY_PROOF_PREFIX == T.IDENTITY_PROOF_PREFIX
+    assert C.IDENTITY_PROOF_KEY == T.IDENTITY_PROOF_KEY
+    assert C.IDENTITY_PROOF_PREFIX != C.NONCE_PROOF_PREFIX
+    proof_key, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
+    assert C.identity_proof(proof_key, nonce) == T.identity_proof(proof_key, nonce)
+    # Keyed by proof_key, not by the token the client sends: an impostor that
+    # learns the token still cannot answer.
+    assert C.identity_proof(proof_key, nonce) != C.nonce_proof(proof_key, nonce)
+
+
+def test_both_halves_name_the_same_stdio_log(monkeypatch, tmp_path):
+    import bootstrap as bs  # noqa: PLC0415
+
+    monkeypatch.setenv("SAM3_GIMP_HOME", str(tmp_path))
+    assert bs.stdio_log() == L.stdio_log()
+
+
+# =========================================================================== #
+# where the weights are -- Setup skips the download exactly when the daemon
+# can load without it
+# =========================================================================== #
+def _complete(folder: Path, *, config=True, weights=True, bin_only=False) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    if config:
+        (folder / "config.json").write_text("{}")
+        (folder / "processor_config.json").write_text("{}")
+        (folder / "tokenizer.json").write_text("{}")
+    if weights:
+        (folder / "model.safetensors").write_bytes(b"x")
+    if bin_only:
+        (folder / "pytorch_model.bin").write_bytes(b"x")
+    return folder
+
+
+def _snapshot(hub: Path, rev: str, *, complete=True, ref=True, mtime=None) -> Path:
+    repo = hub / "models--facebook--sam3"
+    snap = repo / "snapshots" / rev
+    snap.mkdir(parents=True, exist_ok=True)
+    if complete:
+        _complete(snap)
+    else:
+        # What an interrupted download leaves: links to blobs that never came.
+        (snap / "config.json").symlink_to(repo / "blobs" / "never-arrived")
+        (snap / "model.safetensors").symlink_to(repo / "blobs" / "never-either")
+    if ref:
+        (repo / "refs").mkdir(exist_ok=True)
+        (repo / "refs" / "main").write_text(rev)
+    if mtime is not None:
+        os.utime(snap, (mtime, mtime))
+    return snap
+
+
+def _layout_nothing(base, home, extra):
+    return None
+
+
+def _layout_default_user_cache(base, home, extra):
+    return _snapshot(home / ".cache" / "huggingface" / "hub", "rev-a")
+
+
+def _layout_interrupted_download(base, home, extra):
+    _snapshot(home / ".cache" / "huggingface" / "hub", "rev-a", complete=False)
+    return None
+
+
+def _layout_hf_hub_cache_wins(base, home, extra):
+    _snapshot(home / ".cache" / "huggingface" / "hub", "rev-a")
+    extra["HF_HUB_CACHE"] = str(base / "elsewhere-hub")
+    return _snapshot(base / "elsewhere-hub", "rev-b")
+
+
+def _layout_project_hf_home(base, home, extra):
+    return _snapshot(base / "hf" / "hub", "rev-a")
+
+
+def _layout_local_folder_wins(base, home, extra):
+    _snapshot(home / ".cache" / "huggingface" / "hub", "rev-a")
+    return _complete(base / "models" / "sam3")
+
+
+def _layout_ref_points_at_incomplete(base, home, extra):
+    hub = home / ".cache" / "huggingface" / "hub"
+    good = _snapshot(hub, "rev-old", ref=False, mtime=1_000_000)
+    _snapshot(hub, "rev-new", complete=False)
+    return good
+
+
+def _layout_bin_only_local(base, home, extra):
+    _complete(base / "models" / "sam3", weights=False, bin_only=True)
+    return None
+
+
+def _layout_config_only_local(base, home, extra):
+    _complete(base / "models" / "sam3", weights=False)
+    return None
+
+
+def _layout_weights_without_processor(base, home, extra):
+    snap = _snapshot(home / ".cache" / "huggingface" / "hub", "rev-a")
+    for name in ("processor_config.json", "tokenizer.json"):
+        (snap / name).unlink()
+    return None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="builds snapshot symlinks")
+@pytest.mark.parametrize("layout", [
+    _layout_nothing, _layout_default_user_cache, _layout_interrupted_download,
+    _layout_hf_hub_cache_wins, _layout_project_hf_home, _layout_local_folder_wins,
+    _layout_ref_points_at_incomplete, _layout_bin_only_local, _layout_config_only_local,
+    _layout_weights_without_processor,
+], ids=lambda f: f.__name__[len("_layout_"):])
+def test_setup_and_the_daemon_find_the_same_weights(layout, monkeypatch, tmp_path):
+    import bootstrap as bs  # noqa: PLC0415
+    from sam3gimpd import modelmgr  # noqa: PLC0415
+
+    base, home = tmp_path / "base", tmp_path / "home"
+    base.mkdir()
+    home.mkdir()
+    for key in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE",
+                "SAM3_WEIGHTS_DIR", "XDG_DATA_HOME", "SAM3D_RUNTIME_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("SAM3_GIMP_HOME", str(base))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # expanduser on Windows
+    extra: dict = {}
+    expected = layout(base, home, extra)
+    for key, value in extra.items():
+        monkeypatch.setenv(key, value)
+
+    resolved = modelmgr.resolve_model_id()
+    daemon = None if resolved == modelmgr.DEFAULT_MODEL_ID else resolved
+    setup = bs.weights_location()
+
+    def norm(p):
+        return None if p is None else os.path.realpath(str(p))
+
+    assert norm(daemon) == norm(setup), "Setup and the daemon disagree"
+    assert norm(daemon) == norm(expected)
+    assert modelmgr.weights_available() is (expected is not None)
+    assert bs.weights_present() is (expected is not None)

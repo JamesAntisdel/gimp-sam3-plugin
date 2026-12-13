@@ -128,6 +128,10 @@ __all__ = [
     "build_weights_plan",
     "plan_fingerprint",
     "installed_torch_extra",
+    "installed_daemon_extra",
+    "daemon_marker_file",
+    "installed_uv_version",
+    "uv_version_file",
     # state
     "InstallState",
     "load_state",
@@ -155,6 +159,8 @@ __all__ = [
     "local_weights_path",
     "weights_environ",
     "weights_present",
+    "weights_location",
+    "hub_cache_roots",
     "run_doctor",
     "doctor_argv",
     "doctor_view",
@@ -241,10 +247,13 @@ HF_API_BASE = "https://huggingface.co/api"
 
 #: The PyTorch wheel index for each accelerator.  torch is installed from this
 #: index *alone* (``--index-url``), in a step of its own; see
-#: :func:`torch_install_command` for why it is never mixed with PyPI.
+#: :func:`torch_install_command` for why it is never mixed with PyPI.  Each
+#: channel must carry :data:`TORCH_REQUIREMENTS` for cp311 on every platform it
+#: serves: cu128 stops at torch 2.11 and rocm6.4 at 2.9.1, and cu129 has no
+#: Windows wheel of 2.13, so CUDA 13.0 and ROCm 7.1 are the nearest that do.
 TORCH_INDEX_URLS = {
-    "cuda": "https://download.pytorch.org/whl/cu128",
-    "rocm": "https://download.pytorch.org/whl/rocm6.4",  # AMD, Linux x86_64 only
+    "cuda": "https://download.pytorch.org/whl/cu130",
+    "rocm": "https://download.pytorch.org/whl/rocm7.1",  # AMD, Linux x86_64 only
     "cpu": "https://download.pytorch.org/whl/cpu",
     "mps": None,  # Apple Silicon uses the default PyPI wheels
 }
@@ -252,8 +261,10 @@ TORCH_INDEX_URLS = {
 #: torch and torchvision exactly as every accelerator extra in
 #: ``_daemon/pyproject.toml`` pins them.  The managed install puts these in
 #: first, from the index above, and then the daemon with its ``[runtime]``
-#: extra, which names no torch at all.
-TORCH_REQUIREMENTS = ("torch==2.9.0", "torchvision==0.24.0")
+#: extra, which names no torch at all.  2.13.0 is the first torch clear of
+#: GHSA-vgrw-7cvw-pwgx, GHSA-qfhq-4f3w-5fph and GHSA-rrmf-rvhw-rf47.  Its macOS
+#: wheels need macOS 14 or newer.
+TORCH_REQUIREMENTS = ("torch==2.13.0", "torchvision==0.28.0")
 
 #: Every accelerator kind the installer knows how to provision, in the order
 #: the Setup dialog offers them.  Each is an extra in ``_daemon/pyproject.toml``.
@@ -359,7 +370,7 @@ def detect_nvidia(
        when ``nvidia-smi`` is not on ``PATH``.
     """
     env = os.environ if env is None else env
-    which = shutil.which if which is None else which
+    which = _which if which is None else which
     exists = os.path.exists if exists is None else exists
 
     override = (env.get("SAM3_ASSUME_NVIDIA") or "").strip().lower()
@@ -413,15 +424,16 @@ def nvidia_driver_version(*, runner: Optional["CommandRunner"] = None,
     return None
 
 
-#: Oldest NVIDIA driver the cu128 wheels run on (CUDA 12.x minor-version
-#: compatibility: 525.60.13 on Linux, 528.33 on Windows).
-CUDA_MIN_DRIVER = {"windows": (528, 33), "linux": (525, 60)}
+#: Oldest NVIDIA driver the cu130 wheels run on (CUDA 13.x minor-version
+#: compatibility: driver 580 or newer, on Linux and Windows alike).
+CUDA_MIN_DRIVER = {"windows": (580, 0), "linux": (580, 0)}
 
 
 def cuda_driver_warning(accel: "Accelerator") -> Optional[str]:
-    """A sentence for the Setup dialog when the driver predates CUDA 12.8, else
-    ``None``.  A warning, not a blocker: the install itself succeeds, it is the
-    first model load that would fail -- after a 3 GB download."""
+    """A sentence for the Setup dialog when the driver is too old for the
+    CUDA 13.0 wheels, else ``None``.  A warning, not a blocker: the install
+    itself succeeds, it is the first model load that would fail -- after a
+    3 GB download."""
     if accel.kind != "cuda":
         return None
     driver = str(accel.detail.get("driver_version") or "")
@@ -437,10 +449,11 @@ def cuda_driver_warning(accel: "Accelerator") -> Optional[str]:
         parts = (parts[0], 0)
     if parts >= floor:
         return None
-    return ("NVIDIA driver %s is older than the %d.%02d these CUDA 12.8 wheels need. "
+    wanted = "%d.%02d" % floor if floor[1] else "%d" % floor[0]
+    return ("NVIDIA driver %s is older than the %s these CUDA 13.0 wheels need. "
             "Update the driver before installing, or the model will fail to load "
             "with a 'CUDA driver version is insufficient' error."
-            % (driver, floor[0], floor[1]))
+            % (driver, wanted))
 
 
 def detect_rocm(
@@ -464,7 +477,7 @@ def detect_rocm(
     Nothing is spawned; this runs in the same places :func:`detect_nvidia` does.
     """
     env = os.environ if env is None else env
-    which = shutil.which if which is None else which
+    which = _which if which is None else which
     exists = os.path.exists if exists is None else exists
 
     override = (env.get("SAM3_ASSUME_ROCM") or "").strip().lower()
@@ -490,8 +503,10 @@ def platform_blocker(platform_name: Optional[str] = None,
     """Why the managed torch install cannot succeed on this host, or ``None``.
 
     The one host that is common enough to name is the Intel Mac: PyTorch
-    stopped shipping macOS x86_64 wheels after 2.2, and the pinned 2.9 line
-    simply does not exist there.  32-bit and armv7 have never had torch.
+    stopped shipping macOS x86_64 wheels after 2.2, and the pinned 2.13 line
+    simply does not exist there.  32-bit and armv7 have never had torch.  Any
+    other host this plug-in pins no uv build for (Linux on riscv64 or
+    ppc64le, say) is refused here too, rather than by the uv download.
     """
     kind = platform_key(platform_name)
     mach = machine_key(machine)
@@ -503,6 +518,12 @@ def platform_blocker(platform_name: Optional[str] = None,
     if mach in ("i686", "armv7"):
         return ("PyTorch has no wheels for 32-bit %s systems, so Setup cannot "
                 "build an environment here." % mach)
+    if (kind, mach) not in _UV_TRIPLES:
+        return ("Setup builds its environment with uv, and this plug-in pins no "
+                "uv build for %s/%s, so it cannot build one here. Install "
+                "sam3gimpd into a Python environment you manage yourself and "
+                "choose it under 'Use an existing Python environment'."
+                % (kind, mach))
     return None
 
 
@@ -641,6 +662,12 @@ def server_log() -> str:
     return os.path.join(log_dir(), "sam3gimpd.log")
 
 
+def stdio_log() -> str:
+    """A spawned daemon's raw stdout/stderr (``launcher.stdio_log``): stray
+    prints, thread tracebacks, a crash before its logging starts."""
+    return os.path.join(log_dir(), "sam3gimpd.stdio.log")
+
+
 def crash_log() -> str:
     return os.path.join(log_dir(), "crash.log")
 
@@ -719,6 +746,7 @@ def describe_paths() -> Dict[str, str]:
         "lock_file": lock_file(),
         "log_dir": log_dir(),
         "server_log": server_log(),
+        "stdio_log": stdio_log(),
         "crash_log": crash_log(),
         "install_log": install_log(),
         "hf_home": hf_home(),
@@ -943,18 +971,23 @@ def uv_venv_command(
     *,
     python_preference: str = "managed",
 ) -> List[str]:
-    """``uv venv --clear --python 3.11 --python-preference managed <venv>``
+    """``uv venv --no-config --clear --python 3.11 --python-preference managed <venv>``
 
     ``--python-preference managed`` lets uv *download* the pinned interpreter
     when the host has none, which is the whole point: GIMP's embedded Python is
     unusable for torch and the user may have no system Python at all.
 
     ``--clear`` because this step only runs when the venv's interpreter is
-    missing, i.e. when whatever is at ``<venv>`` is broken or half-created --
-    and uv refuses to create a venv over a directory that has no
-    ``pyvenv.cfg``, so Repair could never rebuild one without it.
+    missing, i.e. when whatever is at ``<venv>`` is broken or half-created, or
+    under Reinstall -- and uv refuses to create a venv over a directory that
+    has no ``pyvenv.cfg``, so Repair could never rebuild one without it.
+
+    ``--no-config``, as on every uv command here: a ``uv.toml`` or
+    ``pyproject.toml`` in the working directory, its parents or the user's
+    configuration directory would otherwise add indexes and mirrors to the
+    install (:data:`_INDEX_OVERRIDE_VARS` covers the environment).
     """
-    return [uv, "venv", "--clear", "--python", python_version,
+    return [uv, "venv", "--no-config", "--clear", "--python", python_version,
             "--python-preference", python_preference, venv]
 
 
@@ -966,7 +999,7 @@ def torch_install_command(
     requirements: Sequence[str] = TORCH_REQUIREMENTS,
     reinstall: bool = True,
 ) -> List[str]:
-    """``uv pip install --python <py> --index-url <pytorch index> torch==... torchvision==...``
+    """``uv pip install --python <py> --no-config --index-url <pytorch index> torch==... torchvision==...``
 
     torch is installed on its own, from the PyTorch index **alone**, before the
     daemon.  The alternative -- one command with PyPI plus
@@ -976,12 +1009,14 @@ def torch_install_command(
     index serves every dependency of torch and torchvision itself, for each
     accelerator and platform this installer targets, so it needs no PyPI
     fallback.  Apple Silicon (``index_url`` ``None``) uses PyPI, uv's default.
+    ``--no-config`` (see :func:`uv_venv_command`) keeps a configuration file
+    from adding an index back.
 
     ``reinstall`` makes uv replace an installed torch even when its version
-    already satisfies the pin: ``2.9.0+cpu`` satisfies ``torch==2.9.0``, so
+    already satisfies the pin: ``2.13.0+cpu`` satisfies ``torch==2.13.0``, so
     without it switching a venv from CPU to CUDA kept the CPU build.
     """
-    argv = [uv, "pip", "install", "--python", python]
+    argv = [uv, "pip", "install", "--python", python, "--no-config"]
     if index_url:
         argv += ["--index-url", index_url]
     if reinstall:
@@ -1008,8 +1043,9 @@ def uv_install_command(
 
     * ``--python`` targets the venv explicitly instead of relying on an
       activated environment -- there is no shell here, only ``subprocess``.
-    * No index options: the daemon comes from its local path and its
-      ``[runtime]`` dependencies from PyPI, uv's default.  torch is not among
+    * No index options, and ``--no-config`` so that no configuration file
+      adds one: the daemon comes from its local path and its ``[runtime]``
+      dependencies from PyPI, uv's default.  torch is not among
       them; :func:`torch_install_command` has already installed it from the
       PyTorch index, and nothing here asks for it again.
     * ``source`` is the bundled daemon directory unless given (``SAM3D_SOURCE``
@@ -1022,7 +1058,7 @@ def uv_install_command(
     # BUNDLED_DAEMON_DIRNAME for why that once installed a stranger's package.
     source = daemon_source() if source is None else source
     requirement = "%s[%s]" % (source, extra) if extra else source
-    argv = [uv, "pip", "install", "--python", python]
+    argv = [uv, "pip", "install", "--python", python, "--no-config"]
     if upgrade:
         argv.append("--upgrade")
     if offline:
@@ -1288,12 +1324,15 @@ def build_install_plan(
 
     Keeping the plan a pure value means the setup dialog can *show* it ("we will
     download uv 0.9.7, create a Python 3.11 venv, install torch from
-    download.pytorch.org/whl/cu128, then sam3gimpd"), the tests can assert on
+    download.pytorch.org/whl/cu130, then sam3gimpd"), the tests can assert on
     it, and the installer becomes a dumb loop.
 
-    ``upgrade`` (Reinstall) removes the probes from the torch and daemon steps
-    so they run again, and makes uv reinstall the daemon even at an unchanged
-    version.
+    ``upgrade`` (Reinstall) removes the probes from the venv, torch and daemon
+    steps so they run again -- the venv is rebuilt from scratch, which is what
+    repairs one whose interpreter file exists but cannot run (on Windows, a
+    venv whose base Python was removed) -- and makes uv reinstall the daemon
+    even at an unchanged version.  The uv step is satisfied only by a uv of
+    the plan's version, so a ``UV_VERSION`` bump reaches existing installs.
     """
     env = os.environ if env is None else env
     blocker = platform_blocker(platform_name, machine)
@@ -1318,7 +1357,7 @@ def build_install_plan(
             dest=uv_path,
             weight=1.0,
             detail="uv %s (%s)" % (uv_version, uv_asset_name(platform_name, machine)),
-            satisfied=lambda: os.path.exists(uv_binary()),
+            satisfied=lambda: installed_uv_version() == uv_version,
         ),
         InstallStep(
             key="venv",
@@ -1327,7 +1366,7 @@ def build_install_plan(
             argv=uv_venv_command(uv_path, venv_root(), python_version),
             weight=2.0,
             detail=venv_root(),
-            satisfied=lambda: os.path.exists(venv_python()),
+            satisfied=(None if upgrade else (lambda: os.path.exists(venv_python()))),
         ),
         InstallStep(
             key="torch",
@@ -1352,7 +1391,11 @@ def build_install_plan(
             ),
             weight=2.0,
             detail="the bundled daemon; its dependencies from PyPI",
-            satisfied=(None if upgrade else (lambda: os.path.exists(sam3d_executable()))),
+            # Satisfied only by the daemon installed *with [runtime]*: the
+            # console script alone is what a bare install (install.ps1
+            # -SetupVenv without -Torch) leaves, with no transformers.
+            satisfied=(None if upgrade else (lambda: installed_daemon_extra() == "runtime")),
+            after=lambda: _write_daemon_marker("runtime"),
         ),
         InstallStep(
             key="verify",
@@ -1474,6 +1517,60 @@ def installed_torch_extra() -> Optional[str]:
 
 
 # --------------------------------------------------------------------------- #
+# which daemon install, and which uv, the managed environment holds
+# --------------------------------------------------------------------------- #
+def daemon_marker_file() -> str:
+    """Records that the managed venv's daemon was installed with its
+    ``[runtime]`` extra -- transformers and the rest -- and not bare.
+
+    Inside the venv, like :func:`torch_marker_file`.  ``tools/install.ps1``
+    writes it too, but only when it installed ``[runtime]`` (``-Torch``).
+    """
+    return os.path.join(venv_root(), "sam3-gimp-daemon.json")
+
+
+def _write_daemon_marker(extra: str) -> None:
+    _atomic_write_json(daemon_marker_file(), {"extra": extra, "installed_at": time.time()})
+
+
+def installed_daemon_extra() -> Optional[str]:
+    """The extra the managed venv's daemon was installed with (``"runtime"``),
+    or ``None`` when there is no daemon or no record of one.  A venv built
+    before the record existed has none, so its daemon step runs once more:
+    a quick no-op for uv when ``[runtime]`` is already there."""
+    if not os.path.exists(sam3d_executable()):
+        return None
+    marker = _read_json(daemon_marker_file())
+    if isinstance(marker, dict) and marker.get("extra"):
+        return str(marker["extra"])
+    return None
+
+
+#: The uv that every release fetched before the version record below existed.
+#: A uv binary with no record beside it is taken to be this one, so a future
+#: ``UV_VERSION`` bump replaces it without this release re-downloading it now.
+_UV_VERSION_BEFORE_RECORD = "0.9.7"
+
+
+def uv_version_file() -> str:
+    """The version of the uv at :func:`uv_binary`, written when it is fetched
+    (here, and by ``tools/install.ps1``)."""
+    return os.path.join(tools_dir(), "uv-version.txt")
+
+
+def installed_uv_version() -> Optional[str]:
+    """The version of Setup's own uv, or ``None`` when there is none."""
+    if not os.path.isfile(uv_binary()):
+        return None
+    try:
+        with open(uv_version_file(), "r", encoding="utf-8-sig") as fh:
+            text = fh.read().strip()
+    except OSError:
+        return _UV_VERSION_BEFORE_RECORD
+    return text or None
+
+
+# --------------------------------------------------------------------------- #
 # install journal (resumability)
 # --------------------------------------------------------------------------- #
 @dataclass
@@ -1579,6 +1676,72 @@ class CommandResult:
         return "\n".join(self.lines[-n:])
 
 
+#: Variables that would point uv or pip at another package index, a mirror or
+#: a configuration file.  Every uv command here passes ``--no-config``, but uv
+#: still honours these -- ``UV_CONFIG_FILE`` even overrides ``--no-config`` --
+#: so :class:`CommandRunner` removes them from every child's environment, and
+#: torch keeps coming from the one index the install names.  Only uv and pip
+#: read them.
+_INDEX_OVERRIDE_VARS = (
+    "UV_INDEX_URL", "UV_EXTRA_INDEX_URL", "UV_INDEX", "UV_DEFAULT_INDEX",
+    "UV_INDEX_STRATEGY", "UV_FIND_LINKS", "UV_CONFIG_FILE", "UV_TORCH_BACKEND",
+    "UV_OVERRIDE", "UV_CONSTRAINT", "UV_BUILD_CONSTRAINT",
+    "UV_PYTHON_INSTALL_MIRROR", "UV_PYPY_INSTALL_MIRROR", "UV_PYTHON_DOWNLOADS_JSON_URL",
+    "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_FIND_LINKS", "PIP_CONSTRAINT",
+)
+
+
+def _which(name: str) -> Optional[str]:
+    """``shutil.which``, refusing an answer that is not an absolute path.
+
+    On Windows ``which`` looks in the current directory before ``PATH`` and
+    answers ``.\\name.exe`` when it finds the program there -- in GIMP's
+    working directory, which can be a folder of downloads.  No program found
+    on ``PATH`` has a relative path, so a relative answer is never run.
+    """
+    found = shutil.which(name)
+    if found and os.path.isabs(found):
+        return found
+    return None
+
+
+def _child_cwd() -> str:
+    """Where a child starts when its caller names no directory: the project's
+    base directory, created if need be, never GIMP's working directory.
+
+    ``python -c``, ``-m`` and ``-`` put the working directory first on
+    ``sys.path``, so a ``json.py`` or ``huggingface_hub.py`` lying in it ran
+    inside the interpreter probe and the sign-in step.  The launcher starts
+    the daemon in the same place.
+    """
+    base = base_dir()
+    try:
+        _private_dir(base, tighten=(base == _default_base_dir()))
+        return base
+    except OSError:
+        return _home()
+
+
+def _child_environ(env: Optional[Dict[str, Optional[str]]] = None) -> Dict[str, str]:
+    """The environment a child gets: this process's, without
+    :data:`_INDEX_OVERRIDE_VARS`, with pip reading no configuration file and
+    Python not putting the working directory on ``sys.path``
+    (``PYTHONSAFEPATH``, 3.11+), then ``env`` on top.  A ``None`` value in
+    ``env`` removes that variable."""
+    full = dict(os.environ)
+    for name in _INDEX_OVERRIDE_VARS:
+        full.pop(name, None)
+    # pip's --no-config: os.devnull here means no pip.conf / pip.ini is read.
+    full["PIP_CONFIG_FILE"] = os.devnull
+    full["PYTHONSAFEPATH"] = "1"
+    for key, value in (env or {}).items():
+        if value is None:
+            full.pop(str(key), None)
+        else:
+            full[str(key)] = str(value)
+    return full
+
+
 class CommandRunner:
     """The single choke point for every subprocess the bootstrap runs.
 
@@ -1594,6 +1757,11 @@ class CommandRunner:
     GTK thread, for ``nvidia-smi`` -- for as long as the child liked.
     Stopping a child ends its whole process tree, since uv does its work in
     children of its own.
+
+    Every child starts in the project's base directory unless the caller
+    names another (:func:`_child_cwd`), and with the environment
+    :func:`_child_environ` describes: no index-redirecting variables, and
+    ``env`` on top, where ``None`` removes a variable.
     """
 
     #: How often the wait loop wakes to look at ``cancel`` and the clock.
@@ -1626,7 +1794,7 @@ class CommandRunner:
         self,
         argv: Sequence[str],
         *,
-        env: Optional[Dict[str, str]] = None,
+        env: Optional[Dict[str, Optional[str]]] = None,
         cwd: Optional[str] = None,
         on_line: Optional[Callable[[str], None]] = None,
         timeout: Optional[float] = None,
@@ -1638,12 +1806,13 @@ class CommandRunner:
         Used to hand a program to ``python -`` without it existing as a file,
         which removes an entire failure class: a script written to disk can be
         gone by the time the interpreter opens it.
+
+        ``env`` is added to the child's environment; a ``None`` value removes
+        that variable.  ``cwd`` defaults to the project's base directory.
         """
         argv = [str(a) for a in argv]
         started = time.monotonic()
-        full_env = dict(os.environ)
-        if env:
-            full_env.update({str(k): str(v) for k, v in env.items()})
+        full_env = _child_environ(env)
         lines: List[str] = []
         try:
             proc = subprocess.Popen(
@@ -1652,7 +1821,7 @@ class CommandRunner:
                 stderr=subprocess.STDOUT,
                 stdin=(subprocess.PIPE if input_text is not None
                        else subprocess.DEVNULL),
-                cwd=cwd,
+                cwd=cwd if cwd is not None else _child_cwd(),
                 env=full_env,
                 bufsize=1,
                 encoding=self.encoding,
@@ -1761,8 +1930,13 @@ class CommandRunner:
         try:
             if os.name == "nt":
                 # taskkill /T is the tree; there is no gentler signal to send.
+                # By full path: a bare name is looked up in GIMP's own and
+                # current directories before System32.
+                system_root = (os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT")
+                               or "C:\\Windows")
                 subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    [os.path.join(system_root, "System32", "taskkill.exe"),
+                     "/F", "/T", "/PID", str(proc.pid)],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, timeout=15,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -1967,7 +2141,8 @@ def fetch_uv(
     cancel: Optional[threading.Event] = None,
 ) -> str:
     """Download the uv release archive at ``url``, check it against the
-    SHA-256 pinned in :data:`UV_SHA256`, and install the binary at ``dest``.
+    SHA-256 pinned in :data:`UV_SHA256`, and install the binary at ``dest``,
+    with its version recorded beside it (``uv-version.txt``).
 
     Fails closed: no pinned hash, or a mismatch, and nothing is installed.
     """
@@ -1990,6 +2165,9 @@ def fetch_uv(
                 "proxy." % (expected[:12], actual[:12]))
         log("       sha256 verified")
         extract_uv_archive(archive, dest)
+        # Only a pinned hash got this far, so this is UV_VERSION.
+        _atomic_write_bytes(os.path.join(os.path.dirname(dest) or ".", "uv-version.txt"),
+                            (UV_VERSION + "\n").encode("ascii"))
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
     return dest
@@ -1997,11 +2175,12 @@ def fetch_uv(
 
 def find_uv() -> Optional[str]:
     """A uv to install with, without downloading one: Setup's own, else one
-    on ``PATH`` (a user whose environment uv made usually has it there)."""
+    on ``PATH`` (a user whose environment uv made usually has it there) --
+    found on ``PATH`` itself, never in the current directory."""
     managed = uv_binary()
     if os.path.isfile(managed):
         return managed
-    return shutil.which("uv")
+    return _which("uv")
 
 
 def ensure_uv(
@@ -2039,6 +2218,9 @@ def _http_json(
     ``opener(url, headers=..., timeout=...)`` is injectable so the token flow is
     unit-testable with no network.  Never raises for an HTTP error status: the
     caller wants to *explain* 401 vs 403 to the user, not see a traceback.
+
+    With a token, a redirect is not followed but returned as its 3xx status:
+    urllib would carry the ``Authorization`` header to whatever host it names.
     """
     headers = {"Accept": "application/json", "User-Agent": "sam3-gimp-bootstrap/1"}
     if token:
@@ -2049,9 +2231,11 @@ def _http_json(
         else:
             import urllib.request  # lazy
 
-            resp = urllib.request.urlopen(
-                urllib.request.Request(url, headers=headers), timeout=timeout
-            )
+            request = urllib.request.Request(url, headers=headers)
+            if token:
+                resp = _no_redirect_opener().open(request, timeout=timeout)
+            else:
+                resp = urllib.request.urlopen(request, timeout=timeout)
     except Exception as exc:  # urllib.error.HTTPError included
         status = getattr(exc, "code", None) or getattr(exc, "status", None)
         if status is None:
@@ -2131,9 +2315,13 @@ def _no_redirect_opener() -> Any:
 
 
 def _is_hf_host(url: str) -> bool:
+    """A HuggingFace host reached over https -- the only place a token goes."""
     import urllib.parse  # noqa: PLC0415
 
-    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    parts = urllib.parse.urlsplit(url)
+    if (parts.scheme or "").lower() != "https":
+        return False
+    host = (parts.hostname or "").lower()
     return host in ("huggingface.co", "hf.co") or host.endswith((".huggingface.co", ".hf.co"))
 
 
@@ -2241,8 +2429,31 @@ def check_gated_access(
     return {"ok": False, "status": status, "message": "Unexpected response (HTTP %s)." % status}
 
 
-#: Files that make a directory look like a usable SAM 3 checkpoint.
-_WEIGHT_MARKERS = ("config.json", "preprocessor_config.json")
+#: What makes a directory a complete SAM 3 checkpoint -- the rule Setup and the
+#: daemon (``sam3gimpd.modelmgr.CHECKPOINT_FILES``) share: one file of each
+#: group in ``_WEIGHT_MARKERS`` and at least one ``*.safetensors``, each
+#: resolving to a real file.  ``os.path.isfile`` follows a snapshot's links
+#: into ``blobs/``, so a blob that never finished downloading does not count.
+_WEIGHT_MARKERS = (("config.json",),
+                   ("processor_config.json", "preprocessor_config.json"),
+                   ("tokenizer.json", "tokenizer_config.json"))
+_WEIGHT_SUFFIXES = (".safetensors",)
+
+
+def _missing_markers(path: str) -> List[str]:
+    """The first name of each :data:`_WEIGHT_MARKERS` group ``path`` lacks."""
+    return [group[0] for group in _WEIGHT_MARKERS
+            if not any(os.path.isfile(os.path.join(path, name)) for name in group)]
+
+
+def _checkpoint_complete(path: str) -> bool:
+    try:
+        if _missing_markers(path):
+            return False
+        return any(name.endswith(_WEIGHT_SUFFIXES) and os.path.isfile(os.path.join(path, name))
+                   for name in os.listdir(path))
+    except OSError:
+        return False
 
 
 def inspect_local_weights(path: str) -> Dict[str, Any]:
@@ -2250,7 +2461,8 @@ def inspect_local_weights(path: str) -> Dict[str, Any]:
 
     The second exit from the gated flow (DESIGN.md §7): a user who already
     downloaded the weights points us at the folder.  We check it looks right
-    *now* rather than letting the daemon fail at first inference.
+    *now* rather than letting the daemon fail at first inference, by the same
+    rule the daemon loads by (:data:`_WEIGHT_MARKERS`).
     """
     result: Dict[str, Any] = {"ok": False, "path": path, "message": "", "files": []}
     if not path:
@@ -2267,8 +2479,9 @@ def inspect_local_weights(path: str) -> Dict[str, Any]:
         result["message"] = "Cannot read %s: %s" % (path, exc)
         return result
     result["files"] = entries
-    weights = [e for e in entries if e.endswith((".safetensors", ".bin", ".pth"))]
-    has_config = any(m in entries for m in _WEIGHT_MARKERS)
+    weights = [e for e in entries
+               if e.endswith(_WEIGHT_SUFFIXES) and os.path.isfile(os.path.join(path, e))]
+    missing = _missing_markers(path)
     if not weights:
         # An original Meta checkpoint is a perfectly good thing to be holding;
         # it just needs converting first.  Say so, and let the caller offer it,
@@ -2283,16 +2496,18 @@ def inspect_local_weights(path: str) -> Dict[str, Any]:
                 "account needed." % os.path.basename(original)
             )
             return result
-        result["message"] = "No .safetensors / .bin weight file in that folder."
+        result["message"] = "No .safetensors weight file in that folder."
+        if any(e.endswith((".bin", ".pth")) for e in entries):
+            result["message"] += " (.bin and .pth files are not loaded.)"
         return result
-    if not has_config:
+    if missing:
         result["message"] = (
-            "Found weights but no config.json -- point at the folder that contains "
-            "the whole checkpoint, not just the weight file."
+            "Found weights but no %s -- point at the folder that contains "
+            "the whole checkpoint, not just the weight file." % " or ".join(missing)
         )
         return result
     result["ok"] = True
-    result["message"] = "Found %d weight file(s) and a config.json." % len(weights)
+    result["message"] = "Found %d weight file(s) and the model's config files." % len(weights)
     return result
 
 
@@ -2340,54 +2555,106 @@ def weights_environ() -> Dict[str, str]:
     return {ENV_WEIGHTS_DIR: local} if local else {}
 
 
-def weights_present() -> bool:
-    """Are the SAM 3 weights already on disk?
+def _local_checkpoint_candidates() -> List[str]:
+    """Checkpoint folders outside the hub cache, in the order the daemon
+    tries them (``modelmgr.local_checkpoint``): ``$SAM3_WEIGHTS_DIR``, the
+    folder recorded in ``weights.json``, then ``<base>/models/sam3``,
+    ``<base>/models/facebook--sam3`` and ``<base>/models`` itself."""
+    out: List[str] = []
+    env_path = os.environ.get(ENV_WEIGHTS_DIR)
+    if env_path:
+        out.append(os.path.expanduser(env_path))
+    obj = _read_json(weights_config_file())
+    if isinstance(obj, dict) and isinstance(obj.get("local_path"), str) and obj["local_path"]:
+        out.append(os.path.expanduser(obj["local_path"]))
+    out.append(os.path.join(models_dir(), SAM3_REPO_ID.rsplit("/", 1)[-1]))
+    out.append(os.path.join(models_dir(), SAM3_REPO_ID.replace("/", "--")))
+    out.append(models_dir())
+    return out
 
-    Heuristic and offline by design -- same rule ``tests/conftest.py`` uses, so
-    the two agree.  A HuggingFace snapshot lives at
-    ``<HF_HOME>/hub/models--facebook--sam3``.
-    """
-    if local_weights_path():
-        return True
-    slug = "models--" + SAM3_REPO_ID.replace("/", "--")
-    roots = [hf_home(), models_dir()]
-    env_hf = os.environ.get("HF_HOME")
-    if env_hf:
-        roots.append(env_hf)
-    roots.append(os.path.join(_home(), ".cache", "huggingface"))
+
+def hub_cache_roots() -> List[str]:
+    """HuggingFace hub caches to look in, in order: ``$HF_HUB_CACHE``,
+    ``$HUGGINGFACE_HUB_CACHE``, ``<HF_HOME>/hub`` -- the user's ``HF_HOME``
+    if set, else this project's ``<base>/hf``, which is what every child
+    gets -- and ``~/.cache/huggingface/hub``."""
+    roots: List[str] = []
+    for key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        value = os.environ.get(key)
+        if value:
+            roots.append(os.path.expanduser(value))
+    roots.append(os.path.join(os.path.expanduser(os.environ.get("HF_HOME") or hf_home()), "hub"))
+    roots.append(os.path.join(_home(), ".cache", "huggingface", "hub"))
+    out: List[str] = []
     for root in roots:
-        for candidate in (os.path.join(root, slug), os.path.join(root, "hub", slug)):
-            if _snapshot_has_weights(candidate):
-                return True
-    return False
+        if root not in out:
+            out.append(root)
+    return out
+
+
+def _hub_snapshot(repo_dir: str) -> Optional[str]:
+    """The complete snapshot in a hub cache's ``models--<org>--<name>``
+    directory: the one ``refs/main`` names, if it is complete, else the
+    newest complete one under ``snapshots/`` (by the directory's mtime)."""
+    snapshots = os.path.join(repo_dir, "snapshots")
+    try:
+        with open(os.path.join(repo_dir, "refs", "main"), "r", encoding="utf-8") as fh:
+            ref = fh.read().strip()
+    except (OSError, ValueError):
+        ref = ""
+    if ref and ref not in (".", "..") and "/" not in ref and "\\" not in ref:
+        named = os.path.join(snapshots, ref)
+        if _checkpoint_complete(named):
+            return named
+    try:
+        names = os.listdir(snapshots)
+    except OSError:
+        return None
+    dated = []
+    for name in names:
+        path = os.path.join(snapshots, name)
+        try:
+            dated.append((os.stat(path).st_mtime, name, path))
+        except OSError:
+            continue
+    for _mtime, _name, path in sorted(dated, reverse=True):
+        if _checkpoint_complete(path):
+            return path
+    return None
+
+
+def weights_location() -> Optional[str]:
+    """The checkpoint directory the daemon will load, or ``None``.
+
+    Offline by design, and the same rule as ``sam3gimpd.modelmgr``, so that
+    Setup skips the download exactly when the daemon can load without it:
+    the local folders of :func:`_local_checkpoint_candidates` first, then the
+    ``models--facebook--sam3`` snapshot in each of :func:`hub_cache_roots`.
+    Only a complete checkpoint counts (:data:`_WEIGHT_MARKERS`): an aborted
+    download leaves the cache tree behind, and ``hf download facebook/sam3
+    sam3.pt`` leaves a snapshot holding only the original checkpoint, which
+    ``Sam3Model.from_pretrained`` cannot load.
+    """
+    for path in _local_checkpoint_candidates():
+        if _checkpoint_complete(path):
+            return path
+    repo = "models--" + SAM3_REPO_ID.replace("/", "--")
+    for root in hub_cache_roots():
+        found = _hub_snapshot(os.path.join(root, repo))
+        if found:
+            return found
+    return None
+
+
+def weights_present() -> bool:
+    """Are the SAM 3 weights already on disk?  See :func:`weights_location`."""
+    return weights_location() is not None
 
 
 def _snapshot_has_weights(cache_dir: str) -> bool:
-    """Does a HuggingFace cache directory hold loadable weights?
-
-    Testing that the directory *exists* was not enough and reported the wrong
-    thing to a real user: an aborted or partial download leaves the tree behind,
-    and ``hf download facebook/sam3 sam3.pt`` creates a snapshot containing only
-    the original checkpoint -- which ``Sam3Model.from_pretrained`` cannot load.
-    Both cases claimed "SAM 3 weights are available".
-
-    So look for what actually gets loaded: a ``.safetensors``/``.bin`` beside a
-    ``config.json``, in any snapshot revision.  Entries are usually symlinks
-    into ``blobs/``; ``os.path.isfile`` follows them, so a broken link is
-    correctly treated as absent.
-    """
-    snapshots = os.path.join(cache_dir, "snapshots")
-    if not os.path.isdir(snapshots):
-        # Some layouts (and our own models_dir) hold the files directly.
-        return inspect_local_weights(cache_dir).get("ok", False)
-    try:
-        revisions = sorted(os.listdir(snapshots))
-    except OSError:
-        return False
-    for revision in revisions:
-        if inspect_local_weights(os.path.join(snapshots, revision)).get("ok"):
-            return True
-    return False
+    """Does a hub cache's ``models--<org>--<name>`` directory hold a complete
+    snapshot?  See :func:`_hub_snapshot`."""
+    return _hub_snapshot(cache_dir) is not None
 
 
 
@@ -2432,6 +2699,16 @@ CONVERT_SCRIPT_SHA256 = "d6bf4a6e3703fb677b16e8f6020556ba1d9aff74a6019a67ecc028e
 #: older torch it unpickles arbitrary objects, so a doctored ``.pt`` would run
 #: code as the user.  Conversion therefore refuses an older torch.
 CONVERT_MIN_TORCH = (2, 6)
+
+#: ...and runs with this added to its environment, whatever the user's says.
+#: ``TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1``, which many torch users export,
+#: switches 2.6+ back to unpickling, so it is removed (``None``); and
+#: ``TORCH_FORCE_WEIGHTS_ONLY_LOAD=1`` holds even against an explicit
+#: ``weights_only=False``.
+CONVERT_ENV: Dict[str, Optional[str]] = {
+    "TORCH_FORCE_WEIGHTS_ONLY_LOAD": "1",
+    "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": None,
+}
 
 
 def convert_script_cache() -> str:
@@ -2644,7 +2921,7 @@ def convert_original_checkpoint(
             "That environment has torch %s. The converter loads sam3.pt with "
             "torch.load, which before torch %d.%d unpickles arbitrary objects by "
             "default -- a checkpoint from anywhere but Meta could run code as you. "
-            "Upgrade torch to %d.%d or newer (Setup's own environment uses 2.9), "
+            "Upgrade torch to %d.%d or newer (Setup's own environment uses 2.13), "
             "then convert." % ((probe.get("torch"),) + CONVERT_MIN_TORCH + CONVERT_MIN_TORCH)
         )
         return out
@@ -2666,7 +2943,7 @@ def convert_original_checkpoint(
     os.makedirs(os.path.dirname(out_dir) or ".", exist_ok=True)
     argv = convert_checkpoint_command(python, checkpoint, out_dir)
     result = runner.run(argv, on_line=on_line, timeout=timeout,
-                        input_text=fetched["source"], cancel=cancel)
+                        input_text=fetched["source"], cancel=cancel, env=dict(CONVERT_ENV))
     if cancel is not None and cancel.is_set():
         out["message"] = "Conversion cancelled."
         return out
@@ -2899,7 +3176,8 @@ def inspect_environment(
         venv_present=venv_ok,
         sam3d_present=sam3d_ok,
         weights_present=weights_ok,
-        weights_source=("local:%s" % local) if local else ("hf" if weights_ok else None),
+        weights_source=(("local:%s" % local) if local and _checkpoint_complete(local)
+                        else ("hf" if weights_ok else None)),
         daemon_running=daemon_running,
         daemon_pid=daemon_pid,
         daemon_port=int(runtime["port"]) if runtime else None,
@@ -3124,6 +3402,12 @@ class Installer:
         except BootstrapError as exc:
             setattr(exc, "step_key", step.key)
             raise
+        except Exception as exc:  # noqa: BLE001 -- URLError, OSError, a bad archive
+            # Said in a sentence and charged to this step, like any other
+            # failure; a bare URLError reached the dialog with no step at all.
+            err = BootstrapError("Could not download uv from %s: %s" % (step.url, exc))
+            setattr(err, "step_key", step.key)
+            raise err from exc
         self.log("       -> %s" % step.dest)
 
     def _do_command(self, step: InstallStep, base_frac: float, span: float) -> CommandResult:
@@ -3284,7 +3568,9 @@ def doctor_view(report: Dict[str, Any]) -> Dict[str, Any]:
 
 #: Emitted by :func:`probe_interpreter` inside the *target* interpreter.  It has
 #: to survive an interpreter with no torch, no sam3gimpd and no network, so every
-#: lookup is individually guarded and the result is a single JSON line.
+#: lookup is individually guarded and the result is a single JSON line -- ended
+#: by a newline and flushed, so that whatever the interpreter prints at exit
+#: (merged in from stderr) starts a line of its own.
 _PROBE_SCRIPT = (
     "import json,sys\n"
     "d={'python_version':'.'.join(str(v) for v in sys.version_info[:3]),"
@@ -3311,7 +3597,8 @@ _PROBE_SCRIPT = (
     " d['transformers']=getattr(transformers,'__version__',None)\n"
     "except Exception:\n"
     " d['transformers']=None\n"
-    "sys.stdout.write('SAM3PROBE'+json.dumps(d))\n"
+    "sys.stdout.write('SAM3PROBE'+json.dumps(d)+'\\n')\n"
+    "sys.stdout.flush()\n"
 )
 
 
@@ -3351,7 +3638,12 @@ def probe_interpreter(
         )
         return out
     try:
-        out.update(json.loads(text[marker + len("SAM3PROBE"):].strip()))
+        # The JSON value right after the marker, and nothing past it: text
+        # printed at exit can follow it on the same line.
+        report, _end = json.JSONDecoder().raw_decode(text, marker + len("SAM3PROBE"))
+        if not isinstance(report, dict):
+            raise ValueError("expected a JSON object, got %s" % type(report).__name__)
+        out.update(report)
     except Exception as exc:  # noqa: BLE001
         out["error"] = "Unreadable probe output: %s" % exc
         return out
@@ -3476,13 +3768,15 @@ def install_sam3d_command(python_path: str, source: Optional[str] = None, *,
     With uv, ``--reinstall-package`` rather than ``--upgrade``: the daemon is
     reinstalled even at an unchanged version, and nothing else in the user's
     environment is upgraded along the way.  pip's ``--upgrade`` already only
-    touches what it must.
+    touches what it must.  ``--no-config`` for uv, and for pip the
+    ``PIP_CONFIG_FILE`` :class:`CommandRunner` sets, keep configuration files
+    from adding an index.
     """
     src = source or daemon_source()
     requirement = "%s[runtime]" % src
     uv = uv or find_uv()
     if uv:
-        return [uv, "pip", "install", "--python", python_path,
+        return [uv, "pip", "install", "--python", python_path, "--no-config",
                 "--reinstall-package", DAEMON_DIST_NAME, requirement]
     return [python_path, "-m", "pip", "install", "--upgrade", requirement]
 
@@ -3825,6 +4119,7 @@ def run_doctor(
         "doctor_ok": False,
         "crash_log": tail_file(crash_log(), 40),
         "server_log": tail_file(server_log(), 40),
+        "stdio_log": tail_file(stdio_log(), 40),
         "install_log": tail_file(install_log(), 40),
     }
     argv = doctor_argv()

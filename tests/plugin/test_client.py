@@ -114,17 +114,25 @@ class FakeDaemon:
     rather than a race; ``hello_gate`` does the same to ``GET /hello``, which
     is how a stalled daemon looks from outside.  ``prove_identity=False``
     models a daemon that predates the proof (or an impostor that cannot make
-    it), ``host`` a daemon bound to some other address.
+    it): it writes no ``proof_key`` and answers neither proof.  ``host`` is a
+    daemon bound to some other address.  ``X-Sam3-Api`` is enforced as the
+    daemon does -- ``400 version_mismatch`` for another major -- except on the
+    paths in ``api_exempt``; ``api_exempt=()`` models a daemon that enforces
+    it on ``/hello`` and ``/shutdown`` too, as it did before they were exempt.
     """
 
     def __init__(self, api_version: str = C.API_VERSION, token: str = "t" * 43,
                  stage_delay: float = 0.02, fail_prompts: bool = False,
-                 prove_identity: bool = True, host: str = "127.0.0.1") -> None:
+                 prove_identity: bool = True, host: str = "127.0.0.1",
+                 proof_key: str = "p" * 43,
+                 api_exempt=("/hello", "/shutdown")) -> None:
         self.api_version = api_version
         self.token = token
         self.stage_delay = stage_delay
         self.fail_prompts = fail_prompts
         self.prove_identity = prove_identity
+        self.proof_key = proof_key
+        self.api_exempt = tuple(api_exempt)
         self.host = host
         self.hello_gate = threading.Event()
         self.hello_gate.set()
@@ -191,6 +199,17 @@ class FakeDaemon:
                 if auth != "Bearer " + daemon.token:
                     self._fail("unauthorized", "missing or wrong bearer token")
                     return False
+                sent = self.headers.get("X-Sam3-Api")
+                if sent and self.path.partition("?")[0] not in daemon.api_exempt:
+                    try:
+                        major = int(sent.split(".", 1)[0])
+                    except ValueError:
+                        major = None
+                    if major != int(daemon.api_version.split(".", 1)[0]):
+                        self._fail("version_mismatch", "client API %s != daemon %s"
+                                   % (sent, daemon.api_version),
+                                   {"client": sent, "daemon": daemon.api_version})
+                        return False
                 if daemon.shutting_down and self.path != "/shutdown":
                     self._fail("shutting_down", "the daemon is shutting down")
                     return False
@@ -345,7 +364,7 @@ class FakeDaemon:
         self.connections.clear()
 
     def runtime_info(self, pid=None, host=None):
-        return {
+        info = {
             "port": self.port,
             "token": self.token,
             "pid": int(os.getpid() if pid is None else pid),
@@ -355,6 +374,9 @@ class FakeDaemon:
             "host": self.host if host is None else host,
             "unknown_future_key": "ignored by readers",
         }
+        if self.prove_identity:
+            info["proof_key"] = self.proof_key
+        return info
 
     def client(self, **kwargs):
         kwargs.setdefault("read_timeout", 10.0)
@@ -382,6 +404,9 @@ class FakeDaemon:
         if self.prove_identity and nonce and re.match(r"^[A-Za-z0-9_-]{16,128}$", nonce):
             payload["nonce_proof"] = hmac.new(
                 self.token.encode("utf-8"), b"sam3gimpd-hello:" + nonce.encode("ascii"),
+                hashlib.sha256).hexdigest()
+            payload["identity_proof"] = hmac.new(
+                self.proof_key.encode("utf-8"), b"sam3gimpd-identity:" + nonce.encode("ascii"),
                 hashlib.sha256).hexdigest()
         return payload
 
@@ -705,9 +730,12 @@ class RawServer:
         self.httpd.shutdown()
         self.httpd.server_close()
 
-    def runtime_info(self, pid, token="t" * 43):
-        return {"port": self.port, "token": token, "pid": int(pid), "version": "0.1.1",
+    def runtime_info(self, pid, token="t" * 43, proof_key="p" * 43):
+        info = {"port": self.port, "token": token, "pid": int(pid), "version": "0.1.1",
                 "started_at": time.time(), "host": "127.0.0.1"}
+        if proof_key:
+            info["proof_key"] = proof_key
+        return info
 
 
 def http_response(body: bytes, status: str = "200 OK", headers=None) -> bytes:
@@ -717,11 +745,13 @@ def http_response(body: bytes, status: str = "200 OK", headers=None) -> bytes:
 
 
 def unproven_hello(method, path, headers, proof=None):
-    """A plausible /hello from something that does not hold the token."""
+    """A plausible /hello from something that holds neither the token nor the
+    proof key: ``proof``, if given, is offered as both proofs."""
     payload = {"api_version": C.API_VERSION, "sam3d_version": "0.1.1", "engine_mode": "torch",
                "device": "cuda", "capabilities": ["pcs", "pvs"], "pid": 1}
     if proof is not None:
         payload["nonce_proof"] = proof
+        payload["identity_proof"] = proof
     if path.startswith("/hello"):
         return http_response(json.dumps(payload).encode("utf-8"))
     return http_response(json.dumps({"image_id": "x", "job_id": "y"}).encode("utf-8"),

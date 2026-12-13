@@ -16,7 +16,7 @@ with [Troubleshooting](#troubleshooting) and the plug-in log described there.
 |---|---|
 | **GIMP 3.0.4 or newer** | **Not 3.0.0.** That release shipped a broken Python/GTK runtime on Windows and Python plug-ins simply do not load. Check *Help ▸ About*. |
 | Windows 10 or 11, 64-bit | |
-| An NVIDIA GPU | CUDA 12.8 wheels are installed by default. CPU-only works but is slow and is not the tested path. |
+| An NVIDIA GPU | CUDA 13.0 wheels are installed by default; they need NVIDIA driver 580 or newer. CPU-only works but is slow and is not the tested path. |
 | ~8 GB free disk | ~3.6 GB of model weights plus a torch virtualenv. |
 | A HuggingFace account | The SAM 3 weights are **gated**; you must accept Meta's terms yourself. See [Tab 2](#tab-2--sam-3-weights). |
 | Internet | For the one-time install. Afterwards everything is local. |
@@ -168,9 +168,9 @@ you already have). The button performs, in order:
    beside each release.
 2. **Create a virtualenv** at `%LOCALAPPDATA%\sam3-gimp\venv` with a **pinned Python 3.11**
    that `uv` downloads itself. Your system Python, if any, is not touched or used.
-3. **Install PyTorch** from PyTorch's own wheel index — the CUDA 12.8 build here, the CPU or
+3. **Install PyTorch** from PyTorch's own wheel index — the CUDA 13.0 build here, the CPU or
    ROCm build on machines without an NVIDIA card:
-   `uv pip install --python <venv python> --index-url https://download.pytorch.org/whl/cu128 torch==2.9.0 torchvision==0.24.0`.
+   `uv pip install --python <venv python> --index-url https://download.pytorch.org/whl/cu130 torch==2.13.0 torchvision==0.28.0`.
    This is the big step: torch and the CUDA runtime are around 3 GB.
 4. **Install the daemon** from the plug-in folder, with the libraries it needs from PyPI
    (`transformers` and a few small ones):
@@ -225,9 +225,10 @@ commit and checks its SHA-256 before running it.
 
 **Already downloaded the weights another way?** Use the second exit at the bottom of the
 tab: point *Use this folder* at the directory containing the checkpoint. It is validated on
-the spot — it must hold at least one `.safetensors`/`.bin` file **and** a `config.json`
-(point it at the whole checkpoint folder, not at a single weight file). The daemon is then
-started with `SAM3_WEIGHTS_DIR` pointing there instead of downloading anything.
+the spot — it must hold a `.safetensors` weight file, `config.json`, `processor_config.json`
+and the tokenizer files (point it at the whole checkpoint folder, not at a single weight
+file). The daemon is then started with `SAM3_WEIGHTS_DIR` pointing there instead of
+downloading anything.
 
 ### Tab 3 — Doctor
 
@@ -264,7 +265,7 @@ On the **Install** tab, open **Use an existing Python environment**:
    (in a venv that is `...\Scripts\python.exe`; in a conda env it sits at the env root).
 2. Press **Check**. Setup runs that interpreter and reports back what it found, for example:
 
-   > **Python 3.11.9 - torch 2.9.0 on NVIDIA GeForce RTX 2080 Ti (sm_75) - sam3gimpd not installed**
+   > **Python 3.11.9 - torch 2.13.0 on NVIDIA GeForce RTX 2080 Ti (sm_75) - sam3gimpd not installed**
 
    It will also list anything that would stop it working — no torch, a CPU-only torch build,
    a Python older than 3.10 (the oldest the daemon installs into), or a missing daemon.
@@ -292,14 +293,14 @@ itself if needed) and a copy of the plug-in folder:
 
 ```
 uv venv --python 3.11 sam3-env
-uv pip install --python <sam3-env python> --index-url https://download.pytorch.org/whl/cu128 torch==2.9.0 torchvision==0.24.0
+uv pip install --python <sam3-env python> --index-url https://download.pytorch.org/whl/cu130 torch==2.13.0 torchvision==0.28.0
 uv pip install --python <sam3-env python> "<path to>/sam3_gimp/_daemon[runtime]"
 ```
 
 `<sam3-env python>` is `sam3-env\Scripts\python.exe` on Windows and `sam3-env/bin/python`
-elsewhere. Use `whl/cpu` instead of `whl/cu128` for a CPU-only machine and `whl/rocm6.4` for
+elsewhere. Use `whl/cpu` instead of `whl/cu130` for a CPU-only machine and `whl/rocm7.1` for
 AMD on Linux; on Apple Silicon leave out `--index-url`, since PyTorch's macOS wheels come
-from PyPI. Always install the daemon from the `_daemon` folder, never by name.
+from PyPI (and need macOS 14 or newer). Always install the daemon from the `_daemon` folder, never by name.
 
 ### A daemon on another machine
 
@@ -695,9 +696,9 @@ daemon from the plug-in folder with its `[runtime]` libraries from PyPI:
 
 | Host | Where PyTorch comes from | Notes |
 |---|---|---|
-| Linux + NVIDIA | the cu128 index | Detected via `nvidia-smi` or `/proc/driver/nvidia` |
-| Linux + AMD | the rocm6.4 index | Detected via `/dev/kfd` plus `/opt/rocm` or `rocminfo`; x86_64 only. The daemon runs fp16 on ROCm (`SAM3D_DTYPE=bf16` to override on CDNA/RDNA3) |
-| Apple Silicon | PyPI | fp16 on MPS |
+| Linux + NVIDIA | the cu130 index | Detected via `nvidia-smi` or `/proc/driver/nvidia`; needs driver 580 or newer |
+| Linux + AMD | the rocm7.1 index | Detected via `/dev/kfd` plus `/opt/rocm` or `rocminfo`; x86_64 only. The daemon runs fp16 on ROCm (`SAM3D_DTYPE=bf16` to override on CDNA/RDNA3) |
+| Apple Silicon | PyPI | fp16 on MPS; macOS 14 or newer |
 | Intel Mac | nothing | PyTorch has shipped no macOS x86_64 wheels since 2.2; Setup says so and disables Install. Run the daemon on another machine ([above](#a-daemon-on-another-machine)) |
 | Anything else | the cpu index | Slow but correct |
 

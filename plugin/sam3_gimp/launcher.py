@@ -25,19 +25,21 @@ Windows is the P0 target and its spawn details are load-bearing:
   every time the user presses a button;
 * ``creationflags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`` so the child
   has no console and does not die with the plug-in's process group;
-* stdout/stderr redirected to ``<base>/logs/sam3gimpd.log`` -- a detached process
-  with inherited-but-dead handles would raise on its first ``print``;
+* stdout/stderr redirected to ``<base>/logs/sam3gimpd.stdio.log`` -- a detached
+  process with inherited-but-dead handles would raise on its first ``print``;
 * ``close_fds=True`` so no GIMP handle is leaked into a process that outlives it.
 
 The handshake is ``API.md`` §3.3, implemented step for step in
 :func:`find_or_spawn`, with two rules layered on top because the plug-in
 shares a machine with other processes and other users:
 
-* **a daemon is accepted only if it proves it holds the token** from
-  ``runtime.json`` (the ``/hello`` nonce proof, see ``client.hello``).  A pid
-  that is alive is not evidence: after a crash the pid can belong to anything,
-  and anything -- another user's program included -- can listen on the port the
-  dead daemon had;
+* **a daemon is accepted only if it proves it holds the proof key** from
+  ``runtime.json`` (the ``/hello`` identity proof, see ``client.hello``) -- a
+  secret that, unlike the token, never travels on the wire -- and its port is
+  not even contacted unless its pid may be our daemon.  A pid that is alive is
+  not evidence: after a crash the pid can belong to anything, and anything --
+  another user's program included -- can listen on the port the dead daemon
+  had;
 * **nothing is ever signalled on a guess.**  A process is ended only when it is
   verifiably a ``sam3gimpd serve`` of this user that took the instance lock
   (its command line, its owner, and a creation time no later than the
@@ -82,6 +84,7 @@ __all__ = [
     "lock_file",
     "log_dir",
     "server_log",
+    "stdio_log",
     "crash_log",
     "hf_home",
     "models_dir",
@@ -132,7 +135,7 @@ ENV_COMMAND = "SAM3D_COMMAND"
 
 #: API version this plug-in speaks; must match ``client.API_VERSION``.  Only
 #: the major takes part in the compatibility check.
-API_VERSION = "1.1"
+API_VERSION = "1.2"
 
 # Windows CreateProcess flags (defined here so the module imports on POSIX,
 # where subprocess does not expose them at all).
@@ -241,8 +244,9 @@ class SpawnError(LauncherError):
 class DaemonStartTimeout(LauncherError):
     """The daemon was spawned but never published a usable ``runtime.json``.
 
-    ``log_tail`` holds the last lines of ``logs/sam3gimpd.log`` -- the only evidence
-    available for a detached process whose pipes we deliberately never read
+    ``log_tail`` holds the last lines of ``logs/sam3gimpd.log`` and of the
+    daemon's stdout/stderr (:func:`tail_log`) -- the only evidence available
+    for a detached process whose pipes we deliberately never read
     (``API.md`` §3.3 step 8).
     """
 
@@ -340,6 +344,15 @@ def log_dir() -> str:
 
 def server_log() -> str:
     return os.path.join(log_dir(), "sam3gimpd.log")
+
+
+def stdio_log() -> str:
+    """Where a spawned daemon's stdout and stderr go (stray prints, thread
+    tracebacks, a crash before logging starts).  Its own file, not
+    :func:`server_log`: the daemon's log handler appends to that one through a
+    handle of its own, and on Windows the handle the child inherits is not in
+    append mode, so the two could overwrite each other."""
+    return os.path.join(log_dir(), "sam3gimpd.stdio.log")
 
 
 def crash_log() -> str:
@@ -782,8 +795,19 @@ def delete_runtime_file(path: Optional[str] = None,
 
 
 def tail_log(path: Optional[str] = None, lines: int = 40, max_bytes: int = 65536) -> str:
-    """Last ``lines`` lines of the daemon log, for error dialogs (§3.3 step 8)."""
-    target = path or server_log()
+    """Last ``lines`` lines of the daemon log, for error dialogs (§3.3 step 8).
+
+    Without ``path``: the last lines of ``sam3gimpd.log`` followed by those
+    of the daemon's stdout/stderr (:func:`stdio_log`), when it has any -- a
+    traceback from a crash before logging started is only there.
+    """
+    if path is None:
+        logged = tail_log(server_log(), lines, max_bytes)
+        stdio = tail_log(stdio_log(), lines, max_bytes)
+        if not stdio.strip():
+            return logged
+        return "%s\n--- %s ---\n%s" % (logged, os.path.basename(stdio_log()), stdio)
+    target = path
     try:
         size = os.path.getsize(target)
         with open(target, "rb") as fh:
@@ -953,14 +977,17 @@ def pid_alive(pid: Optional[int]) -> bool:
     # answers kill(pid, 0), but it is dead for every purpose here: it holds no
     # lock, serves nothing, and will never answer /hello.  Reading it as alive
     # made the zombie-daemon handling wait out its whole grace period for
-    # nothing.  /proc is absent elsewhere, which the except covers.
-    try:
-        with open("/proc/%d/stat" % pid, "rb") as fh:
-            state = fh.read().rsplit(b")", 1)[1].split()[0]
-        if state == b"Z":
-            return False
-    except (OSError, IndexError):
-        pass
+    # nothing.  Linux only: on Windows "/proc/<pid>/stat" is a drive-relative
+    # path (<drive>:\proc\...) that any local user can create, and a planted
+    # "Z" there would make a live daemon look dead.
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/%d/stat" % pid, "rb") as fh:
+                state = fh.read().rsplit(b")", 1)[1].split()[0]
+            if state == b"Z":
+                return False
+        except (OSError, IndexError):
+            pass
 
     if platform_key() == "windows":
         try:
@@ -1693,10 +1720,10 @@ def build_command(
         argv += ["--runtime-file", str(runtime_path)]
     if extra_args:
         argv += [str(a) for a in extra_args]
-    # The child's stderr is redirected into sam3gimpd.log by spawn_daemon and
-    # the daemon adds its own file handler for that same file; without this
-    # every line appeared twice.  Stray prints and tracebacks still arrive via
-    # the redirect.
+    # The child's stderr is redirected into sam3gimpd.stdio.log by
+    # spawn_daemon and the daemon logs to sam3gimpd.log with its own file
+    # handler; without this every line would be written to both.  Stray
+    # prints and tracebacks still arrive via the redirect.
     if "--no-stderr-log" not in argv:
         argv.append("--no-stderr-log")
     return argv
@@ -1719,18 +1746,28 @@ def spawn_daemon(
     POSIX: ``start_new_session=True`` (``setsid``), which detaches from the
     controlling terminal and the plug-in's process group.
 
-    Both: stdin from ``os.devnull``, stdout+stderr appended to
-    ``logs/sam3gimpd.log`` (a detached process must never inherit handles that may
-    close under it; created ``0600`` on POSIX), and ``close_fds=True`` so no
-    GIMP file descriptor leaks into a process that outlives GIMP.
+    Both: stdin from ``os.devnull``, stdout+stderr to ``log_path`` or else
+    ``logs/sam3gimpd.stdio.log`` (:func:`stdio_log`; a detached process must
+    never inherit handles that may close under it), and ``close_fds=True`` so
+    no GIMP file descriptor leaks into a process that outlives GIMP.  The
+    spawn itself is recorded in ``logs/sam3gimpd.log``.  Both files are
+    created ``0600`` on POSIX.
+
+    The stdio file is the child's alone, not ``sam3gimpd.log``, which the
+    daemon's log handler writes through a handle of its own; on Windows the handle a child inherits is not in append mode
+    (``O_APPEND`` is emulated per CRT descriptor, in the parent), so the two
+    writers could overwrite each other.  The previous run's file is kept as
+    ``.1``.
     """
     argv = [str(a) for a in argv]
     ensure_layout()
-    target_log = log_path or server_log()
-    try:
-        _private_dir(os.path.dirname(target_log))
-    except OSError:
-        pass
+    target_log = server_log()
+    stdio_path = log_path or stdio_log()
+    for path in (target_log, stdio_path):
+        try:
+            _private_dir(os.path.dirname(path))
+        except OSError:
+            pass
 
     kwargs: Dict[str, Any] = {
         "cwd": cwd or base_dir(),
@@ -1742,20 +1779,32 @@ def spawn_daemon(
     else:
         kwargs["start_new_session"] = True
 
+    banner = ("\n=== sam3gimpd spawn %s: %s ===\n"
+              % (time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(argv))).encode("utf-8", "replace")
+    private = lambda path, flags: os.open(path, flags, 0o600)  # noqa: E731
     log_fh = None
+    stdio_fh = None
     devnull = None
     try:
-        log_fh = open(target_log, "ab", buffering=0,
-                      opener=lambda path, flags: os.open(path, flags, 0o600))
+        log_fh = open(target_log, "ab", buffering=0, opener=private)
+        log_fh.write(banner)
+        log_fh.close()
+        # Keep the previous run's output (a crash traceback, say) as ".1".  A
+        # previous daemon still running keeps it open on Windows, where it
+        # cannot be renamed; then this run's output is appended after it.
+        mode = "wb"
+        if os.path.exists(stdio_path):
+            try:
+                os.replace(stdio_path, stdio_path + ".1")
+            except OSError:
+                mode = "ab"
+        stdio_fh = open(stdio_path, mode, buffering=0, opener=private)
+        stdio_fh.write(banner.lstrip(b"\n"))
         devnull = open(os.devnull, "rb")
-        log_fh.write(
-            ("\n=== sam3gimpd spawn %s: %s ===\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(argv)))
-            .encode("utf-8", "replace")
-        )
         proc = subprocess.Popen(
             argv,
             stdin=devnull,
-            stdout=log_fh,
+            stdout=stdio_fh,
             stderr=subprocess.STDOUT,
             **kwargs
         )
@@ -1769,7 +1818,7 @@ def spawn_daemon(
     finally:
         # The parent must not hold these open: it is about to exit, and on
         # Windows an open handle would keep the log file locked.
-        for fh in (log_fh, devnull):
+        for fh in (log_fh, stdio_fh, devnull):
             if fh is not None:
                 try:
                     fh.close()
@@ -1778,8 +1827,21 @@ def spawn_daemon(
     return proc.pid
 
 
-def shutdown_daemon(info: Dict[str, Any], grace_ms: int = 0) -> bool:
-    """Best-effort ``POST /shutdown`` against a daemon we intend to replace."""
+def shutdown_daemon(info: Dict[str, Any], grace_ms: int = 0,
+                    runtime_path: Optional[str] = None) -> bool:
+    """Best-effort ``POST /shutdown`` against a daemon we intend to replace.
+
+    For a local daemon -- ``info`` read from ``runtime_path``, by default
+    :func:`runtime_file` -- the same gate as the handshake comes first: when
+    its pid is verifiably not a sam3gimpd of this user that existed when the
+    file was written, its port belongs to something else and is not contacted
+    (the request would carry the token).  A remote daemon's pid is another
+    machine's and is not looked up.
+    """
+    if not info.get("remote"):
+        written = _mtime(runtime_path or runtime_file())
+        if _daemon_process(info.get("pid"), not_after=written) is False:
+            return False
     client_mod = _client_module()
     try:
         c = client_mod.Sam3Client.from_runtime_info(
@@ -1855,18 +1917,21 @@ def _probe_runtime(
     """Steps 2-4 of ``API.md`` §3.3 for one ``runtime.json``: what is behind it?
 
     Returns ``(verdict, detail)``; ``detail`` is ``(client, hello)`` for
-    :data:`_ACCEPT` and the hello (or ``None``) otherwise.  Liveness alone
-    never accepts anything -- the daemon must answer the ``/hello`` nonce with
-    the proof only the holder of the token can make -- and a failure to answer
-    only condemns the file when the pid is dead, another user's, or verifiably
-    not a daemon of ours.  A daemon of ours that is slow to answer keeps its
-    ``runtime.json``: without it nothing could ever reach that daemon again.
+    :data:`_ACCEPT` and the hello, the error (or ``None``) otherwise.
+    Liveness alone never accepts anything -- the daemon must answer the
+    ``/hello`` nonce with the identity proof, keyed by the ``proof_key`` in
+    ``runtime.json``, which never travels on the wire -- and a failure to
+    answer only condemns the file when the pid is dead, another user's, or
+    verifiably not a daemon of ours.  A daemon of ours that is slow to answer
+    keeps its ``runtime.json``: without it nothing could ever reach that
+    daemon again.
 
-    Of the answers without a valid proof, only one is acted on: *no* proof
-    from a hello claiming API 1.0, from a pid that is (or may be) a sam3gimpd
-    -- an older build of our daemon (:data:`_OUTDATED`).  A *wrong* proof means
-    something accepted a token it does not hold; it is never sent anything
-    more and never signalled.
+    The port is contacted only after the pid has passed that gate: the
+    request carries the token, and what answers on the port of a pid that is
+    not our daemon is not our daemon either.  A file with no ``proof_key``
+    was written by an older build of our daemon (:data:`_OUTDATED`).  An
+    answer without a valid proof is never sent anything more and never
+    signalled.
     """
     pid = info.get("pid")
     if not pid_alive(pid):
@@ -1875,30 +1940,37 @@ def _probe_runtime(
     if pid_owned(pid) is False:
         note("stale", "pid %s belongs to another user; it is not our daemon" % pid)
         return _STALE, None
+    if _daemon_process(pid, not_after=_mtime(rt_path)) is False:
+        note("stale", "pid %s is not the sam3gimpd that wrote runtime.json; its port "
+                      "%s is not contacted" % (pid, info.get("port")))
+        return _STALE, None
+    proof_key = info.get("proof_key")
+    if not isinstance(proof_key, str) or not proof_key:
+        # The pid is, or may be, a sam3gimpd, and one too old to prove its
+        # identity.  It is asked to exit (and ended only if verified).
+        note("stale", "runtime.json of pid %s has no proof_key: it was written by a "
+                      "sam3gimpd older than API %s, which cannot prove its identity"
+             % (pid, API_VERSION))
+        return _OUTDATED, None
     c = client_mod.Sam3Client.from_runtime_info(
         info, connect_timeout=connect_timeout, read_timeout=read_timeout)
     try:
         hello = c.hello(check=False, timeout=read_timeout)
     except client_mod.DaemonIdentityError as exc:
         c.close()
-        ours = _daemon_process(pid, not_after=_mtime(rt_path))
-        if ours is False:
-            note("stale", "what answers on port %s is not the daemon that wrote "
-                          "runtime.json: %s" % (info.get("port"), exc))
-            return _STALE, None
-        if getattr(exc, "predates_proof", False):
-            # No proof at all, from a hello claiming API 1.0: what an older
-            # build of our own daemon sends -- and the pid is, or may be, a
-            # sam3gimpd.  It is asked to exit (and ended only if verified).
-            note("stale", "pid %s answers like a sam3gimpd older than API %s, which "
-                          "cannot prove its identity" % (pid, API_VERSION))
-            return _OUTDATED, exc.hello
-        # A wrong proof -- or none from something claiming a newer API -- is
-        # not an older build of ours.  Nothing is sent to it and nothing is
+        # A wrong proof, or none: whatever answers does not hold this
+        # runtime.json's proof key.  Nothing is sent to it and nothing is
         # signalled.
         note("stale", "port %s answered without a valid identity proof (%s)"
              % (info.get("port"), getattr(exc, "reason", "?")))
         return _UNPROVEN, exc.hello
+    except client_mod.VersionMismatch as exc:
+        # 400 version_mismatch to /hello itself: a daemon of another major
+        # that checks X-Sam3-Api there too.  Step 4, not a stale file.
+        c.close()
+        note("stale", "daemon speaks API %s, plug-in speaks %s"
+             % (exc.server_api or "?", API_VERSION))
+        return _INCOMPATIBLE, exc
     except (client_mod.RequestTimeout, client_mod.ConnectTimeout, client_mod.DaemonDied) as exc:
         # A connect that times out is caught here too, not as "unavailable":
         # the pid is alive and ours, and a stalled accept loop drops
@@ -1908,6 +1980,18 @@ def _probe_runtime(
             note("stale", "GET /hello failed (%s) and pid %s is not a sam3gimpd daemon" % (exc, pid))
             return _STALE, None
         note("wait", "daemon pid %s did not answer /hello yet (%s)" % (pid, exc))
+        return _BUSY, None
+    except client_mod.ApiError as exc:
+        # An HTTP error.  401 means the token in runtime.json is not this
+        # daemon's (API.md §3.3: delete and respawn).  Anything else -- 503
+        # while it shuts down, a 500 -- from a pid that may be our daemon is
+        # not a reason to delete the only way of reaching it.
+        c.close()
+        if (isinstance(exc, client_mod.AuthError)
+                or _daemon_process(pid, not_after=_mtime(rt_path)) is False):
+            note("stale", "GET /hello failed: %s" % exc)
+            return _STALE, None
+        note("wait", "daemon pid %s answered /hello with an error (%s)" % (pid, exc))
         return _BUSY, None
     except client_mod.Sam3ClientError as exc:
         c.close()
@@ -1930,7 +2014,7 @@ def _retire_daemon(info: Dict[str, Any], rt_path: str, note: Callable[[str, str]
     pid = int(info.get("pid") or 0)
     written = _mtime(rt_path)
     note("stale", "asking pid %d to exit" % pid)
-    shutdown_daemon(info, grace_ms=0)
+    shutdown_daemon(info, grace_ms=0, runtime_path=rt_path)
     deadline = time.time() + RETIRE_WAIT_S
     while time.time() < deadline and pid_alive(pid):
         time.sleep(0.1)
@@ -1976,13 +2060,15 @@ def find_or_spawn(
         1  read runtime.json ....................... missing/invalid -> SPAWN
         2  pid_alive(info.pid) ..................... dead            -> delete, SPAWN
            pid_owned(info.pid) ..................... another user's -> delete, SPAWN
-        3  GET /hello + nonce (1.5s connect, 3.0s read)
-             no answer yet, pid is a daemon of ours  -> wait (never delete), retry
-             refused / 401 / not a daemon of ours    -> delete, SPAWN
-             cannot prove it holds the token         -> never used; an older
-                                                        sam3gimpd of ours is asked
-                                                        to exit, then SPAWN
-        4  api major mismatch ...................... POST /shutdown, delete, SPAWN
+           pid verifiably not a sam3gimpd of ours .. (port never contacted) -> delete, SPAWN
+           no proof_key in runtime.json ............ an older sam3gimpd of ours:
+                                                     asked to exit, then SPAWN
+        3  GET /hello + nonce (3.0s for connect and answer together)
+             no answer yet, or an HTTP error         -> wait (never delete), retry
+             refused / 401                           -> delete, SPAWN
+             cannot make the identity proof          -> never used, never touched
+        4  api major mismatch (in the hello, or a
+           400 version_mismatch) .................. POST /shutdown, delete, SPAWN
         5  ACCEPTED
         6  t0 = time()
         7  launch detached, never wait()
@@ -2024,7 +2110,7 @@ def find_or_spawn(
 
     attempts = 0
     spawned = False
-    last_child: Optional[int] = None
+    last_spawn_at: Optional[float] = None
     last_error: Optional[BaseException] = None
     busy_until: Optional[float] = None
     zombie_ended = False
@@ -2114,7 +2200,11 @@ def find_or_spawn(
             if verdict == _OUTDATED:
                 if not spawn:
                     raise IncompatibleDaemon(_OUTDATED_ADVICE)
-                fresh = spawned and int(info.get("pid") or 0) == last_child
+                # Ours if it started after we spawned.  Not by pid: a uv
+                # venv's pythonw.exe is a launcher that runs the interpreter
+                # as its child, so Popen's pid is never the daemon's.
+                fresh = (last_spawn_at is not None
+                         and float(info.get("started_at") or 0.0) >= last_spawn_at - 1.0)
                 _retire_daemon(info, rt_path, _note)
                 if fresh:
                     # The daemon this call just started is the old one: the
@@ -2123,12 +2213,13 @@ def find_or_spawn(
                     raise IncompatibleDaemon(_OUTDATED_ADVICE)
             elif verdict == _INCOMPATIBLE:
                 # Step 4: incompatible major -> ask it to go away, then respawn.
-                shutdown_daemon(info, grace_ms=0)
+                shutdown_daemon(info, grace_ms=0, runtime_path=rt_path)
                 delete_runtime_file(rt_path, expect=info)
                 if not spawn:
                     raise IncompatibleDaemon(
                         "running daemon speaks API %s, this plug-in speaks %s"
-                        % (getattr(detail, "api_version", "?"), API_VERSION)
+                        % (getattr(detail, "api_version", None)
+                           or getattr(detail, "server_api", None) or "?", API_VERSION)
                     )
             elif verdict == _STALE:
                 delete_runtime_file(rt_path, expect=info)
@@ -2165,7 +2256,7 @@ def find_or_spawn(
         t0 = time.time()
         _note("spawn", " ".join(argv))
         child_pid = spawn_daemon(argv)
-        last_child = child_pid
+        last_spawn_at = t0
         _note("spawn", "child pid %d, waiting for %s" % (child_pid, rt_path))
         proc = _spawned_proc(child_pid)
 

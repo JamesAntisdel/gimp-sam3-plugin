@@ -135,7 +135,7 @@ from gi.repository import Gtk  # noqa: E402
 # package.  tests/plugin/test_entry.py asserts the two agree.
 # =========================================================================== #
 __version__ = "0.1.0"
-API_VERSION = "1.0"
+API_VERSION = "1.2"
 
 PROC_SEGMENT = "plug-in-sam3-segment"
 PROC_SEGMENT_TEXT = "plug-in-sam3-segment-by-text"
@@ -859,11 +859,47 @@ def parse_box(spec):
             "The box %r contains something that is not a number." % (spec,),
             hint='A box is four numbers: "x0,y0,x1,y1" in image pixels.',
         )
+    # float() takes "nan" and "inf", and NaN fails every comparison below, so
+    # a NaN box would sail through to the daemon.  Spelled without math so
+    # the function stays self-contained.
+    if not all(float("-inf") < v < float("inf") for v in box):
+        raise Sam3Error(
+            "The box %r contains something that is not a finite number." % (spec,),
+            hint='A box is four numbers: "x0,y0,x1,y1" in image pixels.',
+        )
     if box[2] <= box[0] or box[3] <= box[1]:
         raise Sam3Error(
             "The box %r is empty: x1 must exceed x0 and y1 must exceed y0." % (spec,)
         )
     return box
+
+
+def fit_prompt_to_image(points, box, width, height):
+    """Hold script coordinates to the image they are meant for.
+
+    Points must lie on the image, ``[0, width] x [0, height]`` in image
+    pixels.  A box is clipped to the image, and refused when nothing of it
+    is left.  Returns the (possibly clipped) box, or None.
+    """
+    for point in points:
+        x, y = point["x"], point["y"]
+        if not (0.0 <= x <= width and 0.0 <= y <= height):
+            raise Sam3Error(
+                "The point %g,%g is outside the image." % (x, y),
+                hint="Points are in image pixels: x from 0 to %d, y from 0 to %d."
+                % (width, height),
+            )
+    if box is None:
+        return None
+    clipped = [max(0.0, box[0]), max(0.0, box[1]),
+               min(float(width), box[2]), min(float(height), box[3])]
+    if clipped[2] <= clipped[0] or clipped[3] <= clipped[1]:
+        raise Sam3Error(
+            "The box %g,%g,%g,%g is outside the image." % tuple(box),
+            hint="A box is in image pixels, and this image is %d x %d."
+            % (width, height),
+        )
+    return clipped
 
 
 def scale_to_upload(value, source_size, upload_size):
@@ -984,8 +1020,11 @@ def _mask_result(outputs, result, upload, prompt_text):
     return from_frame(result.header, blob, source, prompt_text)
 
 
-def _contours_for_paths(mask_result, threshold):
-    """Trace every instance mask into beziers in **model-canvas** coordinates.
+def _contours_for_paths(mask_result, threshold, selected):
+    """Trace the ``selected`` instance masks into beziers in **model-canvas**
+    coordinates.  Only those: the daemon returns everything above its own low
+    floor, and tracing the instances the score filter then drops cost nearly a
+    minute on forty low-score masks.
 
     Uses the ``contours`` module rather than ``ui.canvas``: the canvas tracer
     exists to draw marching ants, so it emits simplified polylines with no hole
@@ -996,8 +1035,11 @@ def _contours_for_paths(mask_result, threshold):
     """
     contours_mod = _import_sibling("contours")
     strokes_for = _need_attr(contours_mod, "instance_strokes", "contours")
+    wanted = set(int(i) for i in selected)
     contours = {}
     for inst in mask_result.instances:
+        if int(inst.instance_id) not in wanted:
+            continue
         strokes = strokes_for(inst.mask, inst.mask_width, inst.mask_height,
                               inst.bbox, threshold=threshold)
         if strokes:
@@ -1006,12 +1048,16 @@ def _contours_for_paths(mask_result, threshold):
 
 
 
-def _report_selection(instances, selected, score_threshold, prompt_text):
+def _report_selection(instances, selected, score_threshold, prompt_text,
+                      interactive=True):
     """Log, and where useful surface, how the score threshold filtered matches.
 
     SAM 3 routinely returns one object as several partial instances.  Applying
     only the top-scoring one then yields a fragment, which reads as "the model
     got it wrong" rather than "the threshold is too high".
+
+    Only a run a person started gets the message: a NONINTERACTIVE call is a
+    script, and in a GUI session every call of a batch would pop one up.
     """
     scores = sorted((float(i.score) for i in instances), reverse=True)
     if not scores:
@@ -1022,6 +1068,8 @@ def _report_selection(instances, selected, score_threshold, prompt_text):
     _log(summary)
 
     dropped = len(scores) - kept
+    if not interactive:
+        return
     if kept and dropped:
         # Only worth interrupting for when something was actually discarded.
         best_dropped = max(s for s in scores if s < score_threshold)
@@ -1037,11 +1085,12 @@ def _report_selection(instances, selected, score_threshold, prompt_text):
         except Exception:
             pass
 
-def _segment(image, drawables, config, engine):
+def _segment(image, drawables, config, engine, interactive=True):
     """Upload, prompt, wait, apply.  Returns the number of instances applied.
 
     Synchronous on purpose: this path has no GTK main loop to keep responsive.
     The interactive canvas uses a worker thread instead (``DESIGN.md`` sec. 4).
+    ``interactive`` is False for a NONINTERACTIVE (scripted) run.
     """
     use_projection = bool(_get(config, "use-projection", True))
     mode_nick = str(_get(config, "output-mode", DEFAULT_OUTPUT_MODE))
@@ -1078,6 +1127,8 @@ def _segment(image, drawables, config, engine):
                 hint='Pass points as "x,y,label;x,y,label" and/or a box as '
                 '"x0,y0,x1,y1", in image pixels.',
             )
+        box = fit_prompt_to_image(points, box, int(image.get_width()),
+                                  int(image.get_height()))
         text = None
         prompt_text = "points"
 
@@ -1191,7 +1242,8 @@ def _segment(image, drawables, config, engine):
     # unguessable: a prompt that returns seven partial matches and applies one
     # looks identical to a prompt that only ever matched once, and the user has
     # no way to tell that lowering the score threshold is the answer.
-    _report_selection(mask_result.instances, selected, score_threshold, prompt_text)
+    _report_selection(mask_result.instances, selected, score_threshold, prompt_text,
+                      interactive)
 
     if not selected:
         best = max((float(i.score) for i in mask_result.instances), default=0.0)
@@ -1222,7 +1274,7 @@ def _segment(image, drawables, config, engine):
 
     contours = None
     if output_mode == "paths":
-        contours = _contours_for_paths(mask_result, mask_threshold)
+        contours = _contours_for_paths(mask_result, mask_threshold, selected)
 
     options = outputs.OutputOptions(
         mode=output_mode,
@@ -1252,10 +1304,10 @@ def _segment(image, drawables, config, engine):
         )
 
     _progress(1.0, "Done")
-    names = getattr(applied, "names", None)
-    if names:
-        return len(names)
-    return len(selected)
+    # What was actually written, which is not len(selected): a mask that is
+    # all below the threshold traces to no path at all, and the layer-mask
+    # output is one layer holding every instance.
+    return int(applied.written)
 
 
 # =========================================================================== #
@@ -1426,7 +1478,7 @@ def _run_scriptable(procedure, run_mode, image, drawables, config, engine, title
     _log("%s: starting (run_mode=%s, output=%s)"
          % (engine, run_mode, _get(config, "output-mode", "?")))
     try:
-        count = _segment(image, drawables, config, engine)
+        count = _segment(image, drawables, config, engine, interactive)
     except Sam3Error as exc:
         _log("%s: failed: %s%s"
              % (engine, exc.message, (" | " + exc.hint) if exc.hint else ""))

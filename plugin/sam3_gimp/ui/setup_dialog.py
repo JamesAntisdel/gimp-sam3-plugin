@@ -39,13 +39,15 @@ import ipaddress
 import os
 import sys
 import threading
+import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, GObject, Gtk, Pango  # noqa: E402
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, GObject, Gtk, Pango  # noqa: E402
 
 # ``bootstrap`` is a sibling module.  Inside GIMP the plug-in directory is on
 # ``sys.path`` (sam3_gimp.py puts it there), so a flat import works; the
@@ -148,21 +150,72 @@ def _hbox(spacing: int = 6) -> Gtk.Box:
     return Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=spacing)
 
 
+def _event_values(result: Any) -> Tuple[Any, ...]:
+    """A ``Gdk.Event`` accessor's answer as its values alone.
+
+    Most PyGObject builds return ``(ok, value...)``; the one GIMP 3.2 ships
+    on Windows drops the boolean (see ``_ev_unpack`` in ``ui/canvas.py``).
+    """
+    if not isinstance(result, tuple):
+        return (result,)
+    if result and isinstance(result[0], bool):
+        return tuple(result[1:]) if result[0] else ()
+    return result
 
 
-def _restart_daemon_for_new_code() -> None:
+def _scrolls_up(event: Any) -> bool:
+    """Does this scroll event move a view towards its top?"""
+    direction = _event_values(event.get_scroll_direction())
+    if direction and direction[0] in (Gdk.ScrollDirection.UP, Gdk.ScrollDirection.DOWN):
+        return direction[0] == Gdk.ScrollDirection.UP
+    deltas = _event_values(event.get_scroll_deltas())
+    return len(deltas) == 2 and float(deltas[1]) < 0.0
+
+
+#: Keys that scroll a read-only text view towards its top.
+_KEYS_UP = frozenset((Gdk.KEY_Up, Gdk.KEY_KP_Up, Gdk.KEY_Page_Up, Gdk.KEY_KP_Page_Up,
+                      Gdk.KEY_Home, Gdk.KEY_KP_Home))
+
+
+class _WouldSpawn(BaseException):
+    """Raised by :class:`_NoSpawnRunner`.  A BaseException, so that no
+    ``except Exception`` on the way out can mistake it for a failed probe."""
+
+
+class _NoSpawnRunner:
+    """A ``bootstrap.CommandRunner`` stand-in that refuses to start anything:
+    handed to ``detect_accelerator`` it finds out whether detection can be
+    answered without a subprocess, without waiting for one."""
+
+    def __init__(self) -> None:
+        self.asked = False
+
+    def run(self, argv: Any, **_kw: Any) -> Any:
+        self.asked = True
+        raise _WouldSpawn()
+
+
+def _restart_daemon_for_new_code(wait: float = 0.0) -> None:
     """Stop a running daemon after its package was reinstalled.
 
     The launcher's handshake only checks the API major, so an old daemon keeps
     answering /hello -- and keeps its old code -- until it idles out.  Ending
     it here is what makes "Reinstall / update" actually take effect.
+
+    ``wait`` is how many seconds to wait for its process to exit.  An install
+    passes one: the daemon holds the venv's interpreter and torch's DLLs open,
+    and Windows will not replace or delete them under it.
     """
     if launcher_mod is None:
         return
     try:
         info = launcher_mod.read_runtime_info()
         if info:
-            launcher_mod.shutdown_daemon(info, grace_ms=0)
+            stopped = launcher_mod.shutdown_daemon(info, grace_ms=0)
+            deadline = time.monotonic() + wait
+            while (stopped and time.monotonic() < deadline
+                   and launcher_mod.pid_alive(info.get("pid"))):
+                time.sleep(0.1)
             launcher_mod.delete_runtime_file()
     except Exception:  # noqa: BLE001 -- best effort; the idle TTL is the backstop
         pass
@@ -189,7 +242,10 @@ def remote_is_off_machine(url: str) -> bool:
         return True
     if not host:
         return True
-    if host == "localhost" or host.endswith(".localhost"):
+    # Only the literal name.  ``*.localhost`` is reserved for loopback, but
+    # whether a given machine's resolver honours that is not something to
+    # bet the token on; a name that DNS answers can be anywhere.
+    if host == "localhost":
         return False
     try:
         return not ipaddress.ip_address(host).is_loopback
@@ -281,14 +337,75 @@ class LogView(Gtk.ScrolledWindow):
         self._buffer = self._view.get_buffer()
         self.add(self._view)
         self._pinned = True
+        self._follow_source = 0
+        # Following stops only when the *user* moves away from the end -- the
+        # wheel or a key on the view, or the scrollbar -- and resumes whenever
+        # the view is back at the end.  ``value-changed`` alone cannot tell
+        # who moved it: scroll_mark_onscreen() animated the adjustment (GTK's
+        # animations are on by default), trimming the top moved it too, every
+        # such value read as "the user scrolled up", and the log stopped
+        # following after a screenful of output, or at the line cap, for good.
+        self._view.connect("scroll-event", self._on_user_scroll)
+        self._view.connect("key-press-event", self._on_user_key)
+        bar = self.get_vscrollbar()
+        if bar is not None:
+            bar.connect("change-value", self._on_user_drag)
         adj = self.get_vadjustment()
         if adj is not None:
             adj.connect("value-changed", self._on_scrolled)
+            adj.connect("changed", self._on_extent_changed)
+        self.connect("destroy", self._on_destroy)
 
-    def _on_scrolled(self, adj: Gtk.Adjustment) -> None:
-        # Stop auto-scrolling as soon as the user scrolls up to read something.
-        at_end = adj.get_value() + adj.get_page_size() >= adj.get_upper() - 24.0
-        self._pinned = bool(at_end)
+    def _at_end(self, value: Optional[float] = None) -> bool:
+        adj = self.get_vadjustment()
+        if value is None:
+            value = adj.get_value()
+        return value + adj.get_page_size() >= adj.get_upper() - 24.0
+
+    def _on_scrolled(self, _adj: Gtk.Adjustment) -> None:
+        if self._at_end():
+            self._pinned = True
+
+    def _on_extent_changed(self, _adj: Gtk.Adjustment) -> None:
+        # More text, trimmed text, a resized window: still at the end if following.
+        if self._pinned:
+            self._follow()
+
+    def _on_user_scroll(self, _view: Gtk.Widget, event: Any) -> bool:
+        if _scrolls_up(event):
+            self._pinned = False      # scrolled up to read something
+        return False
+
+    def _on_user_key(self, _view: Gtk.Widget, event: Any) -> bool:
+        keyval = _event_values(event.get_keyval())
+        if keyval and keyval[0] in _KEYS_UP:
+            self._pinned = False
+        return False
+
+    def _on_user_drag(self, _bar: Gtk.Range, _scroll: Any, value: float) -> bool:
+        if not self._at_end(value):
+            self._pinned = False
+        return False
+
+    def _follow(self) -> None:
+        """Show the end, once GTK has laid the new text out."""
+        if not self._follow_source:
+            self._follow_source = GLib.idle_add(self._snap_to_end, priority=GLib.PRIORITY_LOW)
+
+    def _snap_to_end(self) -> bool:
+        # Set directly, not animated: an animation runs on the frame clock,
+        # which stops while the window is hidden (and on some X servers never
+        # ticks), and a half-run one is a stream of values short of the end.
+        self._follow_source = 0
+        adj = self.get_vadjustment()
+        if self._pinned and adj is not None:
+            adj.set_value(adj.get_upper() - adj.get_page_size())
+        return False
+
+    def _on_destroy(self, *_args: Any) -> None:
+        if self._follow_source:
+            GLib.source_remove(self._follow_source)
+            self._follow_source = 0
 
     def append(self, text: str) -> None:
         end = self._buffer.get_end_iter()
@@ -298,9 +415,7 @@ class LogView(Gtk.ScrolledWindow):
             cut = self._buffer.get_iter_at_line(self._buffer.get_line_count() - _MAX_LOG_LINES)
             self._buffer.delete(start, cut)
         if self._pinned:
-            mark = self._buffer.create_mark(None, self._buffer.get_end_iter(), False)
-            self._view.scroll_mark_onscreen(mark)
-            self._buffer.delete_mark(mark)
+            self._follow()
 
     def set_text(self, text: str) -> None:
         self._buffer.set_text(text)
@@ -402,6 +517,12 @@ class _Worker:
         if thread is not None and thread.is_alive():
             thread.join(timeout)
 
+    def thread_alive(self) -> bool:
+        """Is the last job's thread still running?  Unlike :attr:`busy` this
+        stays true after the dialog is gone, until the thread has unwound."""
+        thread = self._thread
+        return bool(thread is not None and thread.is_alive())
+
 
 # --------------------------------------------------------------------------- #
 # the dialog
@@ -426,8 +547,10 @@ class SetupDialog(Gtk.Dialog):
         # runs ``nvidia-smi`` (about a second on Windows; each query is cut off
         # at 15 s) on the GTK thread, and refresh() is called on every checkbox
         # and combo change -- the dialog visibly hitched each time.  A GPU does
-        # not appear or vanish while a window is open.
+        # not appear or vanish while a window is open.  Detection that has to
+        # run nvidia-smi runs on the worker (see _detect_accelerator).
         self._detected_accel: Optional[bootstrap.Accelerator] = None
+        self._detecting = False
 
         self._notebook = Gtk.Notebook()
         content = self.get_content_area()
@@ -512,7 +635,7 @@ class SetupDialog(Gtk.Dialog):
         self._plan_view = Gtk.Grid(column_spacing=12, row_spacing=2)
         page.pack_start(_frame("What will happen", self._plan_view), False, False, 0)
         # Advisory sentences from the plan (an NVIDIA driver too old for the
-        # CUDA 12.8 wheels, say).  Hidden when there are none.
+        # CUDA 13.0 wheels, say).  Hidden when there are none.
         self._plan_warnings = _label("", wrap=True)
         self._plan_warnings.set_no_show_all(True)
         page.pack_start(self._plan_warnings, False, False, 0)
@@ -564,6 +687,10 @@ class SetupDialog(Gtk.Dialog):
             except Exception:  # pragma: no cover
                 pass
         self._idle_spin.set_value(minutes)
+        self._idle_saved = minutes
+        self._idle_typed: Optional[str] = None
+        self._idle_reverting = False
+        self._idle_spin.connect("output", self._on_idle_output)
         self._idle_spin.connect("value-changed", self._on_idle_changed)
         idle_row.pack_start(self._idle_spin, False, False, 0)
         adv_box.pack_start(idle_row, False, False, 0)
@@ -1054,6 +1181,7 @@ class SetupDialog(Gtk.Dialog):
         self._token_entry.set_input_purpose(Gtk.InputPurpose.PASSWORD)
         self._token_entry.set_hexpand(True)
         self._token_entry.connect("activate", self._on_check_token)
+        self._token_entry.connect("changed", self._on_token_edited)
         entry_row.pack_start(self._token_entry, True, True, 0)
         check = Gtk.Button(label="Check token")
         check.connect("clicked", self._on_check_token)
@@ -1193,9 +1321,12 @@ class SetupDialog(Gtk.Dialog):
         for child in list(self._doctor_grid.get_children()):
             self._doctor_grid.remove(child)
 
-        local = payload.get("local") or {}
-        daemon = payload.get("daemon") or {}
-        memory = daemon.get("memory") or {}
+        # Every field is read defensively: the payload is the daemon's JSON,
+        # and one field of an unexpected type raised here and left the
+        # status on "Running sam3gimpd doctor…" with an empty table.
+        local = _as_dict(payload.get("local"))
+        daemon = _as_dict(payload.get("daemon"))
+        memory = _as_dict(daemon.get("memory"))
 
         def _fmt_bytes(value: Any) -> str:
             try:
@@ -1218,16 +1349,16 @@ class SetupDialog(Gtk.Dialog):
             ("API version", daemon.get("api_version", "—")),
             ("torch", str(daemon.get("torch_version") or daemon.get("torch_available", "—"))),
             ("transformers", str(daemon.get("transformers_version") or "—")),
-            ("Checked with", " ".join(payload.get("doctor_argv") or []) or "—"),
+            ("Checked with", _join(payload.get("doctor_argv"), " ") or "—"),
             ("Weights present", str(local.get("weights_present"))),
             ("Weights source", str(local.get("weights_source") or "—")),
-            ("Models loaded", ", ".join(daemon.get("models_loaded") or []) or "none"),
+            ("Models loaded", _join(daemon.get("models_loaded")) or "none"),
             ("Daemon", ("running, pid %s on port %s" % (local.get("daemon_pid"), local.get("daemon_port")))
                        if local.get("daemon_running") else "not running"),
             ("Last daemon error", _describe_error(daemon.get("last_error"))),
-            ("Install steps done", ", ".join(local.get("completed") or []) or "none"),
+            ("Install steps done", _join(local.get("completed")) or "none"),
         ]
-        for key, value in sorted((local.get("paths") or {}).items()):
+        for key, value in sorted(_as_dict(local.get("paths")).items(), key=lambda kv: str(kv[0])):
             rows.append(("path: %s" % key, value))
 
         for row, (key, value) in enumerate(rows):
@@ -1242,6 +1373,8 @@ class SetupDialog(Gtk.Dialog):
         self._doctor_grid.show_all()
 
         crash = payload.get("crash_log") or []
+        crash = [crash] if isinstance(crash, str) else (
+            [str(line) for line in crash] if isinstance(crash, (list, tuple)) else [])
         self._crash_expander.set_visible(bool(crash))
         self._crash_log.set_text("\n".join(crash) if crash else "")
         if payload.get("message"):
@@ -1256,12 +1389,8 @@ class SetupDialog(Gtk.Dialog):
         if forced and forced != "auto":
             accel = bootstrap.Accelerator(forced, "chosen in Advanced")
         else:
-            if self._detected_accel is None:
-                try:
-                    self._detected_accel = bootstrap.detect_accelerator()
-                except Exception as exc:  # pragma: no cover - defensive
-                    self._detected_accel = bootstrap.Accelerator(
-                        "cpu", "detection failed: %s" % exc)
+            if self._detected_accel is None and not self._detect_accelerator():
+                return              # detecting on the worker; it calls refresh() again
             accel = self._detected_accel
         try:
             report = bootstrap.inspect_environment(accelerator=accel)
@@ -1360,6 +1489,42 @@ class SetupDialog(Gtk.Dialog):
             self._token_ok and report.env_ready and not self._worker.busy
         )
 
+    def _detect_accelerator(self) -> bool:
+        """Fill ``_detected_accel``; False while that is still under way.
+
+        Detection that starts no process -- a forced device, a Mac, no
+        ``nvidia-smi`` on the PATH -- is answered here and now.  Running
+        ``nvidia-smi`` is not: two runs of up to 15 s each would hold the GTK
+        thread while Setup opens.  That goes to the worker,
+        the summary says "Checking", and the result comes back to refresh().
+        """
+        if self._detecting:
+            return False
+        runner = _NoSpawnRunner()
+        try:
+            accel = bootstrap.detect_accelerator(runner=runner)
+        except _WouldSpawn:
+            accel = None
+        except Exception as exc:  # pragma: no cover - defensive
+            accel = bootstrap.Accelerator("cpu", "detection failed: %s" % exc)
+        if accel is not None and not runner.asked:
+            self._detected_accel = accel
+            return True
+        self._detecting = True
+        self._env_summary.set_markup("<b>Checking for a GPU…</b>")
+        self._install_button.set_sensitive(False)
+        self._update_button.set_sensitive(False)
+        self._worker.queue(lambda: bootstrap.detect_accelerator(), self._on_accelerator_detected)
+        return False
+
+    def _on_accelerator_detected(self, accel: Any, error: Optional[BaseException]) -> bool:
+        self._detecting = False
+        if error is not None or accel is None:
+            accel = bootstrap.Accelerator("cpu", "detection failed: %s" % error)
+        self._detected_accel = accel
+        self.refresh()
+        return False
+
     def _pending_steps(self) -> List[Any]:
         """What pressing Install would run: exactly what the Installer will
         do.  Reinstall ignores the journal (its plan has no probes on the
@@ -1404,7 +1569,13 @@ class SetupDialog(Gtk.Dialog):
             cancel=cancel,
             state=state,
         )
-        self._worker.start(installer.run, self._on_install_done, cancel=cancel)
+
+        def run() -> Any:
+            # Before, not after: the install replaces files the daemon has open.
+            _restart_daemon_for_new_code(wait=15.0)
+            return installer.run()
+
+        self._worker.start(run, self._on_install_done, cancel=cancel)
 
     def _on_cancel_clicked(self, *_args: Any) -> None:
         self._worker.request_cancel()
@@ -1438,14 +1609,37 @@ class SetupDialog(Gtk.Dialog):
         self.refresh()
         return False
 
+    def _on_idle_output(self, spin: Gtk.SpinButton) -> bool:
+        # "output" runs after the value has changed but before GTK rewrites
+        # the text from it: the one moment an emptied box ("" -> 0) can be
+        # told apart from a typed "0".  (The "input" signal would be the
+        # natural place, but PyGObject cannot return its out-parameter.)
+        self._idle_typed = spin.get_text()
+        return False
+
     def _on_idle_changed(self, spin: Gtk.SpinButton) -> None:
-        if launcher_mod is None:
+        if launcher_mod is None or self._idle_reverting:
+            return
+        typed = (self._idle_typed or "").strip()
+        try:
+            float(typed)
+        except ValueError:
+            # Emptied, or nothing a number can be read from: GTK makes that a
+            # 0, and 0 means "never exit".  Keep what was saved.
+            self._idle_reverting = True
+            try:
+                spin.set_value(self._idle_saved)
+            finally:
+                self._idle_reverting = False
+            self._set_status("Idle timeout unchanged: enter a number of minutes "
+                             "(0 keeps the daemon running until GIMP closes).")
             return
         try:
             launcher_mod.set_configured_idle_ttl(float(spin.get_value()))
         except Exception as exc:  # noqa: BLE001
             self._set_status("Could not save the idle timeout: %s" % exc)
             return
+        self._idle_saved = float(spin.get_value())
         value = int(round(spin.get_value()))
         self._set_status("Idle timeout saved: %s. Applies when the daemon next starts."
                          % ("never exit" if value == 0 else "%d min" % value))
@@ -1502,7 +1696,9 @@ class SetupDialog(Gtk.Dialog):
             self._remote_status.set_text(str(exc))
             return
         self._refresh_remote_row()
-        _restart_daemon_for_new_code()   # a local daemon would otherwise sit idle
+        # A local daemon would otherwise sit idle.  Stopping it is HTTP (up to
+        # 1.5 s to connect and 3 s to answer), so it runs on the worker.
+        self._worker.queue(lambda: _restart_daemon_for_new_code(), lambda *_a: None)
         self._set_status("Remote daemon saved. The next segmentation uses it.")
 
     def _on_remote_clear(self, _button: Gtk.Button) -> None:
@@ -1602,6 +1798,17 @@ class SetupDialog(Gtk.Dialog):
     # ------------------------------------------------------------------ #
     # weights
     # ------------------------------------------------------------------ #
+    def _on_token_edited(self, *_args: Any) -> None:
+        """A verdict belongs to the token that was checked: any edit takes it
+        back, so Download never runs with an edited, unchecked token."""
+        if self._closed:
+            return
+        was_ok, self._token_ok = self._token_ok, False
+        self._download_button.set_sensitive(False)
+        if was_ok and self._token_entry.get_text().strip():
+            self._token_status.set_markup(
+                '<span alpha="70%">Changed: press Check token again.</span>')
+
     def _on_check_token(self, *_args: Any) -> None:
         token = self._token_entry.get_text().strip()
         self._token_status.set_markup('<span alpha="70%">Checking…</span>')
@@ -1612,9 +1819,16 @@ class SetupDialog(Gtk.Dialog):
                 result["gate"] = bootstrap.check_gated_access(token)
             return result
 
-        self._worker.queue(_work, self._on_token_checked)
+        self._worker.queue(_work, lambda result, error, token=token: self._on_token_checked(
+            result, error, token))
 
-    def _on_token_checked(self, result: Any, error: Optional[BaseException]) -> bool:
+    def _on_token_checked(self, result: Any, error: Optional[BaseException],
+                          token: Optional[str] = None) -> bool:
+        if token is not None and token != self._token_entry.get_text().strip():
+            # Edited while the check ran: this verdict is about the old text.
+            self._token_status.set_markup(
+                '<span alpha="70%">Changed: press Check token again.</span>')
+            return False
         if error is not None or not isinstance(result, dict):
             self._token_ok = False
             self._token_status.set_markup(
@@ -1648,7 +1862,7 @@ class SetupDialog(Gtk.Dialog):
         return False
 
     def _on_download_weights(self, _button: Gtk.Button) -> None:
-        if self._worker.busy or self._report is None:
+        if self._worker.busy or self._report is None or not self._token_ok:
             return
         token = self._token_entry.get_text().strip()
         if not token:
@@ -1677,11 +1891,15 @@ class SetupDialog(Gtk.Dialog):
             journal=False,  # the token flow is per-run; the install's journal stays as it is
             env={"HF_TOKEN": token, "HUGGING_FACE_HUB_TOKEN": token},
         )
-        self._worker.start(
-            installer.run,
-            lambda outcome, error: self._on_install_done(
-                outcome, error, ready="SAM 3 weights downloaded."),
-            cancel=cancel)
+        def _done(outcome: Any, error: Optional[BaseException]) -> bool:
+            self._on_install_done(outcome, error, ready="SAM 3 weights downloaded.")
+            if error is None and outcome is not None and outcome.ok:
+                # Used; huggingface_hub has stored it if it was going to.  Not
+                # left sitting in the entry for as long as the window is open.
+                self._token_entry.set_text("")
+            return False
+
+        self._worker.start(installer.run, _done, cancel=cancel)
 
     def _on_use_local_weights(self, _button: Gtk.Button) -> None:
         path = self._local_chooser.get_filename()
@@ -1778,7 +1996,12 @@ class SetupDialog(Gtk.Dialog):
             self._set_status("Doctor failed: %r" % error)
             return False
         if isinstance(payload, dict):
-            self._render_doctor(payload)
+            try:
+                self._render_doctor(payload)
+            except Exception as exc:  # noqa: BLE001 - never leave "Running…" up
+                traceback.print_exc()
+                self._set_status("Doctor finished, but its report could not be shown: %s" % exc)
+                return False
             self._set_status("Doctor finished.")
         return False
 
@@ -1807,6 +2030,12 @@ class SetupDialog(Gtk.Dialog):
     def _on_destroy(self, *_args: Any) -> None:
         self._closed = True
         self._worker.shutdown()
+        # The entry's buffer outlives the window for as long as anything
+        # holds a reference to it; the token should not.
+        try:
+            self._token_entry.set_text("")
+        except Exception:  # pragma: no cover - already torn down
+            pass
 
     def wait_for_worker(self, timeout: float = 15.0) -> None:
         """After Close: wait for a cancelled job to actually stop.
@@ -1818,6 +2047,11 @@ class SetupDialog(Gtk.Dialog):
         writing into.
         """
         self._worker.join(timeout)
+
+    def worker_alive(self) -> bool:
+        """The non-blocking form of :meth:`wait_for_worker`, for a caller on
+        the GTK thread: poll this (``GLib.timeout_add``) until it is False."""
+        return self._worker.thread_alive()
 
     def _show_error(self, title: str, message: str) -> None:
         dlg = Gtk.MessageDialog(
@@ -1841,6 +2075,17 @@ def _describe_error(err: Any) -> str:
     if not isinstance(err, dict):
         return "—"
     return "%s: %s" % (err.get("code", "?"), err.get("message", ""))
+
+
+def _as_dict(value: Any) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _join(value: Any, sep: str = ", ") -> str:
+    """A list from the Doctor payload as text, whatever its items are."""
+    if isinstance(value, (list, tuple)):
+        return sep.join(str(v) for v in value)
+    return "" if value is None else str(value)
 
 
 # --------------------------------------------------------------------------- #

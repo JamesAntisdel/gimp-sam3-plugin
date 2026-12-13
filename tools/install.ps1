@@ -44,11 +44,12 @@
     before committing to a 3 GB download.
 
 .PARAMETER Accelerator
-    Which torch flavour -Torch installs: 'cuda' (default; NVIDIA, CUDA 12.8
-    wheels) or 'cpu'. Setup's GUI detects this itself; here you say.
+    Which torch flavour -Torch installs: 'cuda' (default; NVIDIA, CUDA 13.0
+    wheels, which need driver 580 or newer) or 'cpu'. Setup's GUI detects this
+    itself; here you say.
 
 .PARAMETER CudaIndex
-    PyTorch wheel index used by -Torch -Accelerator cuda. Default is the cu128
+    PyTorch wheel index used by -Torch -Accelerator cuda. Default is the cu130
     channel. The cpu flavour always uses the /whl/cpu channel.
 
 .PARAMETER PythonVersion
@@ -82,7 +83,7 @@ param(
     [switch] $Torch,
     [ValidateSet('cuda', 'cpu')]
     [string] $Accelerator = 'cuda',
-    [string] $CudaIndex = 'https://download.pytorch.org/whl/cu128',
+    [string] $CudaIndex = 'https://download.pytorch.org/whl/cu130',
     [string] $PythonVersion = '3.11',
     [switch] $Clean,
     [switch] $DryRun
@@ -122,7 +123,21 @@ $UvSha256   = @{
 }
 # torch and torchvision as every accelerator extra in _daemon\pyproject.toml
 # pins them; mirrors bootstrap.TORCH_REQUIREMENTS.
-$TorchRequirements = @('torch==2.9.0', 'torchvision==0.24.0')
+$TorchRequirements = @('torch==2.13.0', 'torchvision==0.28.0')
+# Variables that would point uv or pip at another package index, a mirror or a
+# configuration file; mirrors bootstrap._INDEX_OVERRIDE_VARS.  Every uv call
+# passes --no-config, but uv still reads these (UV_CONFIG_FILE even overrides
+# --no-config), so they are cleared while the environment is built and put
+# back afterwards.  PIP_CONFIG_FILE is set to 'nul' meanwhile, which pip reads
+# as "no configuration file at all".
+$IndexOverrideVars = @(
+    'UV_INDEX_URL', 'UV_EXTRA_INDEX_URL', 'UV_INDEX', 'UV_DEFAULT_INDEX',
+    'UV_INDEX_STRATEGY', 'UV_FIND_LINKS', 'UV_CONFIG_FILE', 'UV_TORCH_BACKEND',
+    'UV_OVERRIDE', 'UV_CONSTRAINT', 'UV_BUILD_CONSTRAINT',
+    'UV_PYTHON_INSTALL_MIRROR', 'UV_PYPY_INSTALL_MIRROR', 'UV_PYTHON_DOWNLOADS_JSON_URL',
+    'PIP_INDEX_URL', 'PIP_EXTRA_INDEX_URL', 'PIP_FIND_LINKS', 'PIP_CONSTRAINT',
+    'PIP_CONFIG_FILE'
+)
 $SkipDirs   = @('__pycache__', '.git', '.mypy_cache', '.pytest_cache', '.ruff_cache')
 $SkipExt    = @('.pyc', '.pyo', '.orig', '.rej', '.swp')
 
@@ -285,7 +300,20 @@ function Find-Uv {
     param([string] $BaseDir)
 
     $bundled = Join-Path $BaseDir 'tools\uv.exe'
-    if (Test-Path -LiteralPath $bundled) { return $bundled }
+    if (Test-Path -LiteralPath $bundled) {
+        # Only a uv of the pinned version, as the Setup dialog decides
+        # (bootstrap.installed_uv_version): the version is recorded when uv is
+        # fetched, and a uv from before the record existed is 0.9.7.
+        $record  = Join-Path $BaseDir 'tools\uv-version.txt'
+        $version = '0.9.7'
+        if (Test-Path -LiteralPath $record) {
+            $text = Get-Content -LiteralPath $record -Raw
+            if ($text) { $version = $text.Trim() } else { $version = '' }
+        }
+        if ($version -eq $UvVersion) { return $bundled }
+        Write-Info "the uv in $BaseDir\tools is $version, not $UvVersion; replacing it"
+        return $null
+    }
 
     $onPath = Get-Command uv -ErrorAction SilentlyContinue
     if ($onPath) { return $onPath.Source }
@@ -339,6 +367,9 @@ function Install-Uv {
         $partial = "$target.part"
         Copy-Item -LiteralPath $exe.FullName -Destination $partial -Force
         Move-Item -LiteralPath $partial -Destination $target -Force
+        # Recorded beside it, as the Setup dialog records it, so that a later
+        # pin bump replaces this uv rather than reusing it.
+        [System.IO.File]::WriteAllText((Join-Path $toolsDir 'uv-version.txt'), "$UvVersion`n")
     }
     catch {
         Fail "Could not download uv $UvVersion : $($_.Exception.Message)" `
@@ -394,6 +425,50 @@ function Write-TorchMarker {
     [System.IO.File]::WriteAllText((Join-Path $Venv 'sam3-gimp-torch.json'), ($data | ConvertTo-Json))
 }
 
+function Write-DaemonMarker {
+    <#  Records that the daemon went in with its [runtime] extra, the marker
+        the Setup dialog checks before it skips its own daemon step
+        (bootstrap.daemon_marker_file).  Written only after a [runtime]
+        install: a bare one has no transformers, and Setup must not skip it. #>
+    param([string] $Venv)
+
+    $data = [ordered]@{
+        extra        = 'runtime'
+        installed_at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    }
+    [System.IO.File]::WriteAllText((Join-Path $Venv 'sam3-gimp-daemon.json'), ($data | ConvertTo-Json))
+}
+
+function Clear-IndexOverrides {
+    <#  Clears $IndexOverrideVars from this process's environment for the
+        duration of the install, and returns what was there for
+        Restore-IndexOverrides. #>
+    $saved = @{}
+    foreach ($name in $IndexOverrideVars) {
+        $value = [System.Environment]::GetEnvironmentVariable($name, 'Process')
+        if ($null -ne $value) {
+            $saved[$name] = $value
+            [System.Environment]::SetEnvironmentVariable($name, $null, 'Process')
+            if ($name -ne 'PIP_CONFIG_FILE') {
+                Write-Info "ignoring $name for this install; packages come only from the indexes named here"
+            }
+        }
+    }
+    # 'nul' is Python's os.devnull on Windows: pip then reads no pip.ini.
+    [System.Environment]::SetEnvironmentVariable('PIP_CONFIG_FILE', 'nul', 'Process')
+    return $saved
+}
+
+function Restore-IndexOverrides {
+    param([hashtable] $Saved)
+
+    [System.Environment]::SetEnvironmentVariable('PIP_CONFIG_FILE', $null, 'Process')
+    if ($null -eq $Saved) { return }
+    foreach ($name in @($Saved.Keys)) {
+        [System.Environment]::SetEnvironmentVariable($name, $Saved[$name], 'Process')
+    }
+}
+
 function New-Sam3Venv {
     param([string] $BaseDir, [string] $DaemonDir, [switch] $WithTorch, [switch] $Simulate)
 
@@ -422,8 +497,10 @@ function New-Sam3Venv {
                 # --python-preference managed lets uv download the interpreter
                 # when the machine has none -- the same call the Setup dialog
                 # makes.  --clear replaces a half-created venv, which uv
-                # otherwise refuses to create over.
-                & $uv venv --clear --python $PythonVersion --python-preference managed $venv
+                # otherwise refuses to create over.  --no-config, on every uv
+                # call here: a uv.toml or pyproject.toml in this directory, its
+                # parents or %APPDATA%\uv could otherwise add an index.
+                & $uv venv --no-config --clear --python $PythonVersion --python-preference managed $venv
                 if ($LASTEXITCODE -ne 0) { Fail "uv venv failed (exit $LASTEXITCODE)." }
             }
             else {
@@ -454,9 +531,9 @@ function New-Sam3Venv {
             Write-Step "Installing torch ($Accelerator) from $index (multi-gigabyte download)"
             if (-not $Simulate) {
                 if ($haveUv) {
-                    # --reinstall-package: 2.9.0+cpu satisfies torch==2.9.0, so
+                    # --reinstall-package: 2.13.0+cpu satisfies torch==2.13.0, so
                     # without it switching to CUDA would keep the CPU build.
-                    & $uv pip install --python $venvPython --index-url $index `
+                    & $uv pip install --python $venvPython --no-config --index-url $index `
                         --reinstall-package torch --reinstall-package torchvision @TorchRequirements
                 }
                 else {
@@ -483,7 +560,7 @@ function New-Sam3Venv {
             # with "No module named pip"; uv installs into it by --python.
             # --reinstall-package: uv would otherwise keep an installed daemon of
             # the same version and ignore the new source.
-            & $uv pip install --python $venvPython --reinstall-package sam3-gimp-daemon $requirement
+            & $uv pip install --python $venvPython --no-config --reinstall-package sam3-gimp-daemon $requirement
         }
         else {
             & $venvPython -m pip install --upgrade pip
@@ -493,6 +570,9 @@ function New-Sam3Venv {
             Fail "sam3gimpd installation failed (exit $LASTEXITCODE)." `
                  "Check the messages above; the daemon itself is pure Python."
         }
+        # Setup skips its own daemon step on this marker, so only a [runtime]
+        # install may write it.
+        if ($WithTorch) { Write-DaemonMarker -Venv $venv }
     }
 
     return $venv
@@ -528,8 +608,14 @@ try {
         # repository has no top-level daemon\ any more.
         $daemonDir = Join-Path $sourceDir '_daemon'
         Write-Step "Building the sam3gimpd environment under $baseDir"
-        $venv = New-Sam3Venv -BaseDir $baseDir -DaemonDir $daemonDir `
-                             -WithTorch:$Torch -Simulate:$DryRun
+        $savedIndexVars = Clear-IndexOverrides
+        try {
+            $venv = New-Sam3Venv -BaseDir $baseDir -DaemonDir $daemonDir `
+                                 -WithTorch:$Torch -Simulate:$DryRun
+        }
+        finally {
+            Restore-IndexOverrides -Saved $savedIndexVars
+        }
         Write-Ok "environment ready at $venv"
         if (-not $Torch) {
             Write-Warn2 'torch was not installed: the daemon will only run in --stub mode.'
