@@ -517,6 +517,20 @@ def buffer_set(buffer, rect, fmt: str, data: bytes) -> None:
     )
 
 
+def mask_format(drawable) -> str:
+    """The babl format that puts mask bytes into ``drawable`` unchanged.
+
+    A mask value is a coverage, not a brightness, so babl must not convert it:
+    ``Y' u8`` written to a drawable that stores linear ``Y`` turns 128 into
+    55.  Layer masks are always linear, and so are the channels of every image
+    that is not 8-bit non-linear.
+    """
+    from gi.repository import Babl
+
+    name = Babl.get_name(drawable.get_format())
+    return FORMAT_GRAY if name.startswith("Y'") else "Y u8"
+
+
 def drawable_offsets(drawable) -> Tuple[int, int]:
     """``(offset_x, offset_y)`` from a GIMP 3 ``(ok, x, y)`` or a bare ``(x, y)``."""
     offsets = drawable.get_offsets()
@@ -627,7 +641,8 @@ def _layer_work_image(image, drawable, width: int, height: int):
     The copy is a duplicate, so it arrives with the layer's own visibility,
     opacity and mode; it is made visible, opaque and NORMAL so the flatten
     yields the layer's pixels -- not pink for a red layer at 30 %, and not a
-    refusal to flatten a hidden one.
+    refusal to flatten a hidden one.  It has the layer's locks as well, under
+    which GIMP does not move or show it, so those come off first.
 
     Deleted again if anything fails before it is handed back.
     """
@@ -635,6 +650,8 @@ def _layer_work_image(image, drawable, width: int, height: int):
     try:
         copy = Gimp.Layer.new_from_drawable(drawable, work)
         work.insert_layer(copy, None, 0)
+        copy.set_lock_position(False)
+        copy.set_lock_visibility(False)
         offset_x, offset_y = drawable_offsets(drawable)
         copy.set_offsets(offset_x, offset_y)
         copy.set_visible(True)
@@ -854,7 +871,7 @@ def write_soft_mask(
     y: int,
     use_offsets: bool = True,
 ) -> bool:
-    """Write ``Y' u8`` bytes into ``drawable`` at image-space ``(x, y)``.
+    """Write uint8 mask bytes into ``drawable`` at image-space ``(x, y)``.
 
     Everything else in this module works in image space; this is the single
     place where layer offsets are undone.  ``use_offsets=True`` (the default)
@@ -891,7 +908,7 @@ def write_soft_mask(
     put_y = max(dest_y, 0)
 
     buffer = drawable.get_buffer()
-    buffer_set(buffer, _rect(put_x, put_y, crop_w, crop_h), FORMAT_GRAY, payload)
+    buffer_set(buffer, _rect(put_x, put_y, crop_w, crop_h), mask_format(drawable), payload)
     buffer.flush()
     drawable.update(put_x, put_y, crop_w, crop_h)
     return True
@@ -942,7 +959,8 @@ def build_mask_channel(
     buffer = channel.get_buffer()
     if zero_fill:
         # Do not assume gimp_channel_new zero-fills (VERIFY item 5).
-        buffer_set(buffer, _rect(0, 0, width, height), FORMAT_GRAY, b"\x00" * (width * height))
+        buffer_set(buffer, _rect(0, 0, width, height), mask_format(channel),
+                   b"\x00" * (width * height))
 
     scaled = scale_soft_mask(
         mask, mask_width, mask_height, placement.width, placement.height

@@ -279,6 +279,12 @@ class FakeLayer(FakeItem):
         self.image.log.append(("copy", self.name))
         return dup
 
+    def is_group(self):
+        return False
+
+    def get_lock_content(self):
+        return False
+
     def add_alpha(self):
         self.has_alpha = True
 

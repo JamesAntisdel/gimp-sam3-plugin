@@ -190,6 +190,19 @@ class TestActiveLayerUpload:
         for x, y in ((0, 0), (14, 12), (15, 11), (35, 12), (15, 22)):
             assert _pixel(upload, x, y) == (255, 255, 255), (x, y)
 
+    @pytest.mark.parametrize("lock", ["position", "visibility", "content"])
+    def test_a_locked_hidden_layer_uploads_too(self, fake_gimp, lock):
+        """The work copy has the locks as well, which keep it where it is and
+        hidden; the user's layer keeps its own."""
+        img, obj = self._image(fake_gimp)
+        obj.set_visible(False)
+        getattr(obj, "set_lock_" + lock)(True)
+        upload = self._read(img, obj)
+        assert _pixel(upload, 20, 15) == (255, 0, 0)
+        assert _pixel(upload, 0, 0) == (255, 255, 255)
+        assert fake_gimp.Gimp.refusals == []
+        assert getattr(obj, "get_lock_" + lock)() is True and obj.get_visible() is False
+
     def test_the_work_copy_is_flattened_visible_opaque_and_normal(self, fake_gimp, monkeypatch):
         stubs = fake_gimp
         img, obj = self._image(stubs)
@@ -294,13 +307,13 @@ class TestAnExistingLayerMaskIsKept:
                  (6, 11): 255,                                 # object, old mask white
                  (1, 4): 0, (1, 11): 0}                        # not the object
         assert {at: _effective_alpha(target, *at) for at in shown} == shown
-        masking = [r for r in fake_gimp.Gimp.refusals if "mask" in r[0]]
-        assert masking == []
+        assert fake_gimp.Gimp.refusals == []
 
     @pytest.mark.parametrize("switched_on", [True, False], ids=["mask-on", "mask-off"])
     def test_a_failed_in_place_apply_puts_the_old_mask_back(self, fake_gimp, monkeypatch,
                                                             switched_on):
         img, layer = self._masked(fake_gimp)
+        layer.get_mask().get_buffer().data[:256] = bytes(range(256))
         layer.set_apply_mask(switched_on)
         layer.set_edit_mask(False)
         before = bytes(layer.get_mask().get_buffer().data)
@@ -341,6 +354,81 @@ class TestAnExistingLayerMaskIsKept:
         assert (bytes(layer.get_buffer().data), layer.get_format()) == (pixels, fmt)
         img.redo()
         assert img.criticals == []
+
+
+# =========================================================================== #
+# a copy is made without a call GIMP turns down
+# =========================================================================== #
+@pytest.mark.parametrize("mode", [OutputMode.LAYER_MASKS, OutputMode.LAYER_GROUPS])
+@pytest.mark.parametrize("kind", ["plain", "content", "position", "group"])
+def test_copying_a_layer_makes_no_refused_call(fake_gimp, kind, mode):
+    """Each one is an error message on the user's screen, for an Apply that worked."""
+    stubs = fake_gimp
+    img, _backdrop = _image(stubs)
+    if kind == "group":
+        layer = stubs.GroupLayer.new(img, "group")
+    else:
+        layer = stubs.Layer.new(img, "patch", 10, 8, stubs.ImageType.RGB_IMAGE, 100.0,
+                                stubs.LayerMode.NORMAL)
+        layer.set_offsets(5, 3)
+        if kind != "plain":
+            getattr(layer, "set_lock_" + kind)(True)
+    img.insert_layer(layer, None, 0)
+    result = _result([Instance(0, 0.9, "x", (6, 4, 12, 9), 6, 5, _solid(6, 5))], 24, 16)
+    applied = apply_result(img, result, OutputOptions(mode=mode, flush_displays=False),
+                           layer=layer)
+    copy, = applied.layers
+    assert stubs.Gimp.refusals == []
+    assert copy.get_offsets() == layer.get_offsets()
+    if kind == "plain":
+        assert copy.has_alpha()
+
+
+# =========================================================================== #
+# soft mask values arrive unchanged in every image precision
+# =========================================================================== #
+@pytest.mark.parametrize("precision", ["U8_NON_LINEAR", "U8_LINEAR", "U16_NON_LINEAR",
+                                       "FLOAT_LINEAR"])
+class TestSoftEdgesInEveryPrecision:
+    """The bytes are coverage.  Converted as if they were brightness, the 50 %
+    contour of a soft edge moves and the object comes out too small."""
+
+    def _apply(self, stubs, precision, mode, instances):
+        img = stubs.Image.new_with_precision(24, 16, stubs.ImageBaseType.RGB,
+                                             getattr(stubs.Precision, precision))
+        layer = stubs.Layer.new(img, "backdrop", 24, 16, stubs.ImageType.RGB_IMAGE, 100.0,
+                                stubs.LayerMode.NORMAL)
+        img.insert_layer(layer, None, 0)
+        applied = apply_result(img, _result(instances, 24, 16),
+                               OutputOptions(mode=mode, flush_displays=False), layer=layer)
+        return img, applied
+
+    def _ramp(self):
+        """One instance holding every value the threshold ramp produces."""
+        return Instance(0, 0.9, "x", (0, 0, 24, 8), 24, 8, bytes(range(64, 256)))
+
+    @pytest.mark.parametrize("mode", [OutputMode.SELECTION, OutputMode.CHANNELS,
+                                      OutputMode.LAYER_MASKS, OutputMode.LAYER_GROUPS])
+    def test_the_ramp_is_kept(self, fake_gimp, precision, mode):
+        img, applied = self._apply(fake_gimp, precision, mode, [self._ramp()])
+        if mode == OutputMode.SELECTION:
+            written = img.get_selection()
+        elif mode == OutputMode.CHANNELS:
+            written, = applied.channels
+        else:
+            written = applied.layers[0].get_mask()
+        table = threshold_table(128, 32)
+        expected = bytes(table[v] for v in range(64, 256)) + bytes(24 * 8)
+        assert bytes(written.get_buffer().data) == expected
+
+    def test_an_overlap_is_merged_from_the_same_values(self, fake_gimp, precision):
+        """Merging reads back what an earlier instance wrote."""
+        faint = Instance(1, 0.8, "x", (0, 0, 24, 8), 24, 8, _solid(24, 8, 132))
+        img, _applied = self._apply(fake_gimp, precision, OutputMode.SELECTION,
+                                    [self._ramp(), faint])
+        table = threshold_table(128, 32)
+        expected = bytes(max(table[v], table[132]) for v in range(64, 256)) + bytes(24 * 8)
+        assert _selection(img) == expected
 
 
 # =========================================================================== #
@@ -758,13 +846,45 @@ def test_paths_mode_traces_only_the_instances_that_are_applied(entry, monkeypatc
 # --------------------------------------------------------------------------- #
 # num-instances is what was written
 # --------------------------------------------------------------------------- #
-def test_a_mask_below_threshold_in_paths_mode_returns_zero(entry):
-    entry.answer(lambda w, h: [(0.9, "thing", (2, 2, 10, 8), _block((2, 2, 10, 8), 100))])
+_ALL_MODES = ["selection-replace", "selection-add", "selection-subtract",
+              "selection-intersect", "channels", "layer-masks", "layer-groups", "paths"]
+
+
+@pytest.mark.parametrize("mode", _ALL_MODES)
+def test_a_mask_with_nothing_at_the_threshold_leaves_the_image_alone(entry, mode):
+    entry.answer(lambda w, h: [(0.9, "thing", (2, 2, 10, 8), _block((2, 2, 10, 8), 120))])
     img, layer = _image(entry.stubs)
-    ret = entry.run("run_segment_by_text", img, [layer], text="thing", output_mode="paths")
+    img.set_selection_rect(1, 1, 5, 5)
+    before, steps = _selection(img), len(img.undo_steps)
+    ret = entry.run("run_segment_by_text", img, [layer], text="thing", output_mode=mode)
+    assert _status(ret) == PDBStatusType.EXECUTION_ERROR
+    assert "mask threshold" in _error_text(ret)
+    assert _selection(img) == before and len(img.undo_steps) == steps
+    assert (img.get_layers(), img.get_channels(), img.get_paths()) == ([layer], [], [])
+
+
+@pytest.mark.parametrize("mode", _ALL_MODES)
+def test_an_empty_mask_among_others_is_neither_written_nor_counted(entry, mode):
+    full, empty = (2, 2, 10, 8), (12, 4, 20, 12)
+    entry.answer(lambda w, h: [(0.9, "thing", full, _block(full)),
+                               (0.8, "thing", empty, _block(empty, 100))])
+    img, layer = _image(entry.stubs)
+    ret = entry.run("run_segment_by_text", img, [layer], text="thing", output_mode=mode)
     assert _status(ret) == PDBStatusType.SUCCESS, _error_text(ret)
-    assert img.get_paths() == []
-    assert _count(ret) == 0
+    assert _count(ret) == 1
+    assert len(img.get_channels()) == (1 if mode == "channels" else 0)
+    if mode == "layer-groups":
+        assert len(img.get_layers()[0].get_children()) == 1
+
+
+def test_the_dialog_is_told_about_empty_masks(fake_gimp):
+    """``min_area`` was not what dropped them, so they are a note of their own."""
+    img, layer = _image(fake_gimp)
+    result = _result([Instance(0, 0.9, "x", (2, 2, 10, 8), 8, 6, _solid(8, 6)),
+                      Instance(1, 0.8, "x", (12, 4, 20, 12), 8, 8, _solid(8, 8, 100))], 24, 16)
+    applied = apply_result(img, result, OutputOptions(flush_displays=False), layer=layer)
+    assert (applied.written, applied.dropped) == (1, [])
+    assert applied.note == "1 instance(s) had nothing left at this mask threshold"
 
 
 _THREE = [(0.9, "thing", (2, 2, 8, 6)), (0.8, "thing", (10, 2, 16, 6)),
@@ -788,6 +908,41 @@ def test_num_instances_counts_what_each_mode_wrote(entry, mode, created):
         assert created(img) == 3
     elif mode == "layer-masks":
         assert created(img) == 1          # one layer, a union of three
+
+
+# --------------------------------------------------------------------------- #
+# the candidates for one point are alternatives, not parts
+# --------------------------------------------------------------------------- #
+_PART, _WHOLE = (8, 5, 12, 9), (2, 2, 20, 14)
+
+
+def _candidates(_w, _h):
+    return [(0.4, "", _WHOLE, _block(_WHOLE)), (0.9, "", _PART, _block(_PART))]
+
+
+@pytest.mark.parametrize("mode", ["selection-replace", "layer-masks"])
+def test_merging_modes_use_only_the_best_candidate(entry, mode):
+    entry.answer(_candidates)
+    img, layer = _image(entry.stubs)
+    ret = entry.run("run_segment_by_points", img, [layer], points="10,7,1",
+                    output_mode=mode, max_instances=3)
+    assert _status(ret) == PDBStatusType.SUCCESS, _error_text(ret)
+    assert _count(ret) == 1
+    if mode == "layer-masks":
+        shown = bytes(img.get_layers()[0].get_mask().get_buffer().data)
+    else:
+        shown = _selection(img)
+    assert shown.count(255) == 4 * 4 and shown.count(0) == 24 * 16 - 4 * 4
+
+
+@pytest.mark.parametrize("mode", ["channels", "layer-groups", "paths"])
+def test_modes_with_one_item_each_keep_every_candidate(entry, mode):
+    entry.answer(_candidates)
+    img, layer = _image(entry.stubs)
+    ret = entry.run("run_segment_by_points", img, [layer], points="10,7,1",
+                    output_mode=mode, max_instances=3)
+    assert _status(ret) == PDBStatusType.SUCCESS, _error_text(ret)
+    assert _count(ret) == 2
 
 
 # --------------------------------------------------------------------------- #
