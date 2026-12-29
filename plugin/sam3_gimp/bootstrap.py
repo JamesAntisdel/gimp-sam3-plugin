@@ -258,6 +258,19 @@ TORCH_INDEX_URLS = {
     "mps": None,  # Apple Silicon uses the default PyPI wheels
 }
 
+#: The CUDA 12.6 build of the same torch, for GPUs the CUDA 13.0 one has no
+#: code for.  Its index carries :data:`TORCH_REQUIREMENTS` for cp311 on Windows
+#: and Linux.
+CUDA_OLD_GPU_INDEX_URL = "https://download.pytorch.org/whl/cu126"
+
+#: The oldest and newest compute capability each build has code for on x86_64:
+#: Turing and everything after it, and Maxwell to Hopper.  On aarch64 the 12.6
+#: build reaches no further back than the 13.0 one, so it is not used there.
+CUDA_CAPABILITIES = {
+    TORCH_INDEX_URLS["cuda"]: ((7, 5), None),
+    CUDA_OLD_GPU_INDEX_URL: ((5, 0), (9, 0)),
+}
+
 #: torch and torchvision exactly as every accelerator extra in
 #: ``_daemon/pyproject.toml`` pins them.  The managed install puts these in
 #: first, from the index above, and then the daemon with its ``[runtime]``
@@ -390,6 +403,9 @@ def detect_nvidia(
             driver = nvidia_driver_version(runner=runner, smi=smi)
             if driver:
                 detail["driver_version"] = driver
+            capability = nvidia_compute_capability(runner=runner, smi=smi)
+            if capability:
+                detail["compute_capability"] = capability
             return True, detail
         return False, {"source": "nvidia-smi", "returncode": result.returncode}
 
@@ -406,39 +422,70 @@ def detect_nvidia(
     return False, {"source": "none"}
 
 
-def nvidia_driver_version(*, runner: Optional["CommandRunner"] = None,
-                          smi: str = "nvidia-smi") -> Optional[str]:
-    """``"576.02"`` from ``nvidia-smi --query-gpu=driver_version``, or ``None``."""
+def _nvidia_query(field: str, runner: Optional["CommandRunner"], smi: str) -> List[str]:
+    """The version-like answers of ``nvidia-smi --query-gpu=<field>``, one per
+    GPU; none when it fails.  One field at a time: a driver too old to know a
+    field refuses the whole query."""
     runner = runner or CommandRunner()
     try:
         result = runner.run(
-            [smi, "--query-gpu=driver_version", "--format=csv,noheader"], timeout=15.0)
+            [smi, "--query-gpu=" + field, "--format=csv,noheader"], timeout=15.0)
     except Exception:  # noqa: BLE001
-        return None
+        return []
     if result.returncode != 0:
-        return None
-    for line in result.lines:
-        candidate = line.strip().split(",")[0].strip()
-        if re.match(r"^\d+(\.\d+)*$", candidate):
-            return candidate
-    return None
+        return []
+    values = [line.strip().split(",")[0].strip() for line in result.lines]
+    return [v for v in values if re.match(r"^\d+(\.\d+)*$", v)]
 
 
-#: Oldest NVIDIA driver the cu130 wheels run on (CUDA 13.x minor-version
-#: compatibility: driver 580 or newer, on Linux and Windows alike).
+def nvidia_driver_version(*, runner: Optional["CommandRunner"] = None,
+                          smi: str = "nvidia-smi") -> Optional[str]:
+    """``"576.02"`` from ``nvidia-smi --query-gpu=driver_version``, or ``None``."""
+    values = _nvidia_query("driver_version", runner, smi)
+    return values[0] if values else None
+
+
+def nvidia_compute_capability(*, runner: Optional["CommandRunner"] = None,
+                              smi: str = "nvidia-smi") -> Optional[Tuple[int, int]]:
+    """``(7, 5)`` from ``nvidia-smi --query-gpu=compute_cap``, or ``None``.
+    With several GPUs, the newest: the one torch uses by default is the
+    fastest."""
+    versions = [_version_tuple(v) for v in _nvidia_query("compute_cap", runner, smi)]
+    return max((v for v in versions if v), default=None)
+
+
+def cuda_build_runs(index_url: Optional[str], accel: "Accelerator") -> bool:
+    """Does the CUDA build from ``index_url`` have code for this GPU?  Yes
+    when either is unknown: only a known mismatch is worth acting on."""
+    capability = accel.detail.get("compute_capability")
+    if not capability or index_url not in CUDA_CAPABILITIES:
+        return True
+    oldest, newest = CUDA_CAPABILITIES[index_url]
+    return oldest <= tuple(capability) and (newest is None or tuple(capability) <= newest)
+
+
+#: Oldest NVIDIA driver each CUDA build runs on.  Minor-version compatibility
+#: makes it the oldest of the whole CUDA 13 or CUDA 12 line.
 CUDA_MIN_DRIVER = {"windows": (580, 0), "linux": (580, 0)}
+CUDA_OLD_GPU_MIN_DRIVER = {"windows": (528, 33), "linux": (525, 60)}
 
 
 def cuda_driver_warning(accel: "Accelerator") -> Optional[str]:
-    """A sentence for the Setup dialog when the driver is too old for the
-    CUDA 13.0 wheels, else ``None``.  A warning, not a blocker: the install
+    """A sentence for the Setup dialog when the GPU, or its driver, is too old
+    for the CUDA wheels, else ``None``.  A warning, not a blocker: the install
     itself succeeds, it is the first model load that would fail -- after a
     2 GB download."""
     if accel.kind != "cuda":
         return None
+    index_url = torch_index_url("cuda", accel)
+    if not cuda_build_runs(index_url, accel):
+        return ("No CUDA build of this PyTorch supports this NVIDIA GPU (compute "
+                "capability %d.%d). Choose 'CPU only' under Advanced."
+                % tuple(accel.detail["compute_capability"]))
+    old_gpu = index_url == CUDA_OLD_GPU_INDEX_URL
     driver = str(accel.detail.get("driver_version") or "")
     platform = str(accel.detail.get("platform") or platform_key())
-    floor = CUDA_MIN_DRIVER.get(platform)
+    floor = (CUDA_OLD_GPU_MIN_DRIVER if old_gpu else CUDA_MIN_DRIVER).get(platform)
     if not driver or floor is None:
         return None
     try:
@@ -450,10 +497,10 @@ def cuda_driver_warning(accel: "Accelerator") -> Optional[str]:
     if parts >= floor:
         return None
     wanted = "%d.%02d" % floor if floor[1] else "%d" % floor[0]
-    return ("NVIDIA driver %s is older than the %s these CUDA 13.0 wheels need. "
+    return ("NVIDIA driver %s is older than the %s these CUDA %s wheels need. "
             "Update the driver before installing, or the model will fail to load "
             "with a 'CUDA driver version is insufficient' error."
-            % (driver, wanted))
+            % (driver, wanted, "12.6" if old_gpu else "13.0"))
 
 
 def detect_rocm(
@@ -576,9 +623,15 @@ def torch_extra_for(accel: "Accelerator | str") -> str:
     return "cpu"
 
 
-def torch_index_url(extra: str) -> Optional[str]:
-    """The PyTorch index for a wheel flavour, or ``None`` when PyPI serves it."""
-    return TORCH_INDEX_URLS.get(extra)
+def torch_index_url(extra: str, accel: Optional[Accelerator] = None) -> Optional[str]:
+    """The PyTorch index for a wheel flavour, or ``None`` when PyPI serves it.
+    ``accel`` picks between the two CUDA builds: the CUDA 13.0 one unless the
+    GPU is known to be too old for it."""
+    url = TORCH_INDEX_URLS.get(extra)
+    if (extra == "cuda" and accel is not None and not cuda_build_runs(url, accel)
+            and machine_key(accel.detail.get("machine")) == "x86_64"):
+        return CUDA_OLD_GPU_INDEX_URL
+    return url
 
 
 # --------------------------------------------------------------------------- #
@@ -1073,8 +1126,8 @@ def uv_install_command(
 
 #: Verification runs through the venv's *interpreter*, not the ``sam3gimpd`` console
 #: script, so it works even if the entry point failed to be written.  It fails
-#: (exit 1) when torch or transformers cannot be imported: either one missing
-#: means the daemon cannot load SAM 3, and an install that passes verify and
+#: (exit 1) when torch, torchvision or transformers cannot be imported: any one
+#: missing means the daemon cannot load SAM 3, and an install that passes verify and
 #: then fails every segmentation is worse than one that stops here.
 VERIFY_SNIPPET = (
     "import json,sys\n"
@@ -1092,6 +1145,13 @@ VERIFY_SNIPPET = (
     " d['torch_error']=str(e)\n"
     " missing.append('torch (%s)'%e)\n"
     "try:\n"
+    " import torchvision\n"
+    " d['torchvision']=torchvision.__version__\n"
+    "except Exception as e:\n"
+    " d['torchvision']=None\n"
+    " d['torchvision_error']=str(e)\n"
+    " missing.append('torchvision (%s)'%e)\n"
+    "try:\n"
     " import transformers\n"
     " d['transformers']=transformers.__version__\n"
     "except Exception as e:\n"
@@ -1106,9 +1166,9 @@ VERIFY_SNIPPET = (
 
 
 def verify_command(python: str) -> List[str]:
-    """Import ``sam3gimpd``, torch and transformers inside the new venv and
-    print a one-line JSON report; exits non-zero when torch or transformers
-    is missing."""
+    """Import ``sam3gimpd``, torch, torchvision and transformers inside the new
+    venv and print a one-line JSON report; exits non-zero when one of them is
+    missing."""
     return [python, "-c", VERIFY_SNIPPET]
 
 
@@ -1181,7 +1241,8 @@ class InstallStep:
     the journal was lost, which is what makes a partial install self-heal, and
     one whose probe fails runs even if the journal says it was done, because
     the files it made can be gone (a deleted venv, antivirus).  A step with no
-    probe (verify) always runs.  ``after`` runs once the step has succeeded.
+    probe (verify) always runs.  ``before`` runs just before the command, and
+    ``after`` once it has succeeded.
     """
 
     key: str
@@ -1194,6 +1255,7 @@ class InstallStep:
     detail: str = ""
     satisfied: Optional[Callable[[], bool]] = None
     env: Dict[str, str] = field(default_factory=dict)
+    before: Optional[Callable[[], None]] = None
     after: Optional[Callable[[], None]] = None
 
     def is_satisfied(self) -> bool:
@@ -1342,7 +1404,7 @@ def build_install_plan(
         platform_name=platform_name, machine=machine, env=env, runner=runner
     )
     extra = torch_extra_for(accel)
-    index_url = torch_index_url(extra)
+    index_url = torch_index_url(extra, accel)
     src = source or daemon_source(env)
 
     uv_path = uv_binary()
@@ -1378,7 +1440,9 @@ def build_install_plan(
             # Satisfied only by torch installed *for this accelerator*: the
             # daemon's console script existing said nothing about which torch
             # sat beside it, so switching CPU -> CUDA kept the CPU build.
-            satisfied=(None if upgrade else (lambda: installed_torch_extra() == extra)),
+            satisfied=(None if upgrade else (
+                lambda: installed_torch_extra() == extra and _installed_torch_runs(accel))),
+            before=_remove_torch_marker,
             after=lambda: _write_torch_marker(extra, index_url),
         ),
         InstallStep(
@@ -1403,7 +1467,7 @@ def build_install_plan(
             kind="command",
             argv=verify_command(py),
             weight=0.5,
-            detail="import sam3gimpd, torch, transformers",
+            detail="import sam3gimpd, torch, torchvision, transformers",
             satisfied=None,  # always cheap; always re-run
         ),
     ]
@@ -1487,6 +1551,22 @@ def _write_torch_marker(extra: str, index_url: Optional[str]) -> None:
         "requirements": list(TORCH_REQUIREMENTS),
         "installed_at": time.time(),
     })
+
+
+def _remove_torch_marker() -> None:
+    """Before torch is replaced: a step that fails halfway can leave the venv
+    with no torch, and the old marker would vouch for the one that is gone."""
+    try:
+        os.remove(torch_marker_file())
+    except OSError:
+        pass
+
+
+def _installed_torch_runs(accel: Accelerator) -> bool:
+    """Does the CUDA build in the managed venv have code for this GPU?  The
+    two builds are installed as the same accelerator."""
+    marker = _read_json(torch_marker_file())
+    return not isinstance(marker, dict) or cuda_build_runs(marker.get("index_url"), accel)
 
 
 def installed_torch_extra() -> Optional[str]:
@@ -1721,6 +1801,13 @@ def _child_environ(env: Optional[Dict[str, Optional[str]]] = None) -> Dict[str, 
     full = dict(os.environ)
     for name in _INDEX_OVERRIDE_VARS:
         full.pop(name, None)
+    # GIMP on macOS sets it to its own Python's directory, where any other
+    # interpreter fails to find its standard library and exits at once.
+    full.pop("PYTHONHOME", None)
+    # uv's cache and the Python it downloads stay in the base directory, so
+    # deleting that removes everything.
+    full["UV_CACHE_DIR"] = os.path.join(cache_dir(), "uv")
+    full["UV_PYTHON_INSTALL_DIR"] = os.path.join(base_dir(), "python")
     # pip's --no-config: os.devnull here means no pip.conf / pip.ini is read.
     full["PIP_CONFIG_FILE"] = os.devnull
     full["PYTHONSAFEPATH"] = "1"
@@ -3038,6 +3125,14 @@ def convert_original_checkpoint(
         )
         return out
 
+    if not probe.get("torchvision"):
+        out["message"] = (
+            "torchvision is missing from that environment or does not work with its torch, "
+            "and the converter needs it. Install the torchvision release made for torch %s, "
+            "then convert." % probe.get("torch")
+        )
+        return out
+
     fetched = convert_script_source(on_line=on_line, opener=opener)
     if not fetched["ok"]:
         out["message"] = fetched["message"]
@@ -3046,9 +3141,11 @@ def convert_original_checkpoint(
     out_dir = out_dir or converted_weights_dir()
     os.makedirs(os.path.dirname(out_dir) or ".", exist_ok=True)
     argv = convert_checkpoint_command(python, checkpoint, out_dir)
+    env = dict(CONVERT_ENV)
+    if not os.environ.get("HF_HOME"):
+        env["HF_HOME"] = hf_home()  # the tokenizer it downloads
     result = runner.run(argv, on_line=on_line, timeout=timeout,
-                        input_text=conversion_program(fetched["source"]), cancel=cancel,
-                        env=dict(CONVERT_ENV))
+                        input_text=conversion_program(fetched["source"]), cancel=cancel, env=env)
     if cancel is not None and cancel.is_set():
         out["message"] = "Conversion cancelled."
         return out
@@ -3179,8 +3276,9 @@ class EnvironmentReport:
 
     @property
     def managed_ready(self) -> bool:
-        """The environment Setup builds for itself is complete."""
-        return self.uv_present and self.venv_present and self.sam3d_present
+        """The environment Setup builds for itself is complete.  uv is not
+        part of it: the daemon starts without it, and an update fetches it."""
+        return self.venv_present and self.sam3d_present
 
     @property
     def env_ready(self) -> bool:
@@ -3267,7 +3365,7 @@ def inspect_environment(
     else:
         missing = [
             key
-            for key, ok in (("uv", uv_ok), ("venv", venv_ok),
+            for key, ok in (("uv", uv_ok or (venv_ok and sam3d_ok)), ("venv", venv_ok),
                             ("sam3gimpd", sam3d_ok), ("weights", weights_ok))
             if not ok
         ]
@@ -3429,6 +3527,8 @@ class Installer:
                 base_frac = done_weight / total
                 span = step.weight / total
 
+                if step.before is not None:
+                    step.before()
                 if step.kind == "download":
                     self._do_download(step, base_frac, span)
                 else:
@@ -3521,7 +3621,6 @@ class Installer:
         env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
         env.setdefault("PYTHONUNBUFFERED", "1")
         env.setdefault(ENV_HOME, base_dir())
-        env.setdefault("UV_CACHE_DIR", os.path.join(cache_dir(), "uv"))
 
         self.log("       $ %s" % _redact(step.argv))
         pulse = _Pulse(self.on_progress, base_frac, span, step.title)
@@ -3687,6 +3786,11 @@ _PROBE_SCRIPT = (
     "except Exception as e:\n"
     " d['torch']=None; d['torch_error']=str(e)\n"
     "try:\n"
+    " import torchvision\n"
+    " d['torchvision']=getattr(torchvision,'__version__',None)\n"
+    "except Exception as e:\n"
+    " d['torchvision']=None; d['torchvision_error']=str(e)\n"
+    "try:\n"
     " import sam3gimpd\n"
     " d['sam3gimpd']=getattr(sam3gimpd,'__version__','unknown')\n"
     "except Exception:\n"
@@ -3704,7 +3808,8 @@ _PROBE_SCRIPT = (
 def probe_interpreter(
     python_path: str, *, runner: Optional[CommandRunner] = None, timeout: float = 60.0
 ) -> Dict[str, Any]:
-    """Ask an interpreter what it has: Python version, torch, CUDA, sam3gimpd.
+    """Ask an interpreter what it has: Python version, torch, CUDA, torchvision,
+    transformers, sam3gimpd.
 
     Used by **Setup ▸ Install ▸ Use an existing Python environment** so the user
     finds out *before* committing that the interpreter they picked has no torch,
@@ -3764,6 +3869,8 @@ def describe_interpreter(probe: Dict[str, Any]) -> str:
             bits.append("torch %s on %s%s" % (torch_version, name, suffix))
         else:
             bits.append("torch %s, CPU only" % torch_version)
+        if not probe.get("torchvision"):
+            bits.append("no usable torchvision")
     else:
         bits.append("no torch")
     bits.append("transformers %s" % probe["transformers"]
@@ -3771,6 +3878,10 @@ def describe_interpreter(probe: Dict[str, Any]) -> str:
     bits.append("sam3gimpd %s" % probe["sam3gimpd"]
                 if probe.get("sam3gimpd") else "sam3gimpd not installed")
     return " - ".join(bits)
+
+
+def _interpreter_too_old(probe: Dict[str, Any]) -> bool:
+    return (_version_tuple(probe.get("python_version")) or (0, 0)) < MIN_INTERPRETER
 
 
 def interpreter_problems(probe: Dict[str, Any]) -> List[str]:
@@ -3782,14 +3893,9 @@ def interpreter_problems(probe: Dict[str, Any]) -> List[str]:
     problems: List[str] = []
     if not probe.get("ok"):
         return [probe.get("error") or "Unusable interpreter."]
-    version = str(probe.get("python_version") or "0.0")
-    try:
-        major, minor = (int(p) for p in version.split(".")[:2])
-    except Exception:  # noqa: BLE001
-        major, minor = 0, 0
-    if (major, minor) < MIN_INTERPRETER:
+    if _interpreter_too_old(probe):
         problems.append("Python %s is too old; the daemon needs %d.%d or newer."
-                        % ((version,) + MIN_INTERPRETER))
+                        % ((probe.get("python_version") or "0.0",) + MIN_INTERPRETER))
     if not probe.get("torch"):
         problems.append(
             "No torch in this environment. Install PyTorch there first, or let "
@@ -3799,6 +3905,12 @@ def interpreter_problems(probe: Dict[str, Any]) -> List[str]:
         problems.append(
             "torch is present but reports no CUDA device, so segmentation will "
             "run on the CPU and be slow."
+        )
+    if probe.get("torch") and not probe.get("torchvision"):
+        problems.append(
+            "torchvision is missing or does not work with this torch, and SAM 3 cannot "
+            "prepare an image without it. Install the torchvision release made for "
+            "torch %s; Setup leaves both alone in your environment." % probe["torch"]
         )
     if not probe.get("sam3gimpd"):
         problems.append(
@@ -3818,6 +3930,13 @@ def interpreter_problems(probe: Dict[str, Any]) -> List[str]:
     return problems
 
 
+def interpreter_can_load(probe: Dict[str, Any]) -> bool:
+    """Does this environment have all that loading SAM 3 takes, whether or not
+    the daemon is installed in it yet?"""
+    return bool(probe.get("ok") and not _interpreter_too_old(probe) and probe.get("torch")
+                and probe.get("torchvision") and probe.get("transformers"))
+
+
 def interpreter_can_serve(probe: Dict[str, Any]) -> bool:
     """Could a daemon in this environment actually load SAM 3?
 
@@ -3825,23 +3944,24 @@ def interpreter_can_serve(probe: Dict[str, Any]) -> bool:
     environment with no transformers count as set up, so the plug-in opened its
     segmentation dialog and only failed once the user had typed a prompt.
     """
-    return bool(probe.get("ok") and probe.get("sam3gimpd") and probe.get("transformers"))
+    return interpreter_can_load(probe) and bool(probe.get("sam3gimpd"))
 
 
 
 def install_button_state(probe: Dict[str, Any]) -> Tuple[bool, str]:
     """``(enabled, label)`` for the install button on the existing-env row.
 
-    Enabled whenever torch is present -- including when the environment can
-    already serve.  It was disabled in that state, which left no way to *update*
+    Enabled whenever torch is present and Python is new enough for the daemon
+    -- including when the environment can already serve.  It was disabled in
+    that state, which left no way to *update*
     the daemon after pulling a new version: the user did every step and the
     old daemon kept running, visibly, with the old idle TTL in its log.
     """
-    if not probe.get("ok") or not probe.get("torch"):
+    if not probe.get("ok") or not probe.get("torch") or _interpreter_too_old(probe):
         return False, "Install sam3gimpd here"
     if not probe.get("sam3gimpd"):
         return True, "Install sam3gimpd here"
-    if not interpreter_can_serve(probe):
+    if not probe.get("transformers"):
         return True, "Install missing packages here"
     return True, "Reinstall / update sam3gimpd here"
 
@@ -4065,8 +4185,9 @@ def daemon_update_command(
 
     The interpreter the user chose in Setup wins
     (:func:`resolve_daemon_install_command`: uv, else its own pip, else a
-    freshly fetched uv); otherwise the managed venv via its uv.  Either way it
-    is the daemon's ``[runtime]`` extra, which never names torch, with
+    freshly fetched uv); otherwise the managed venv via uv, fetched again if
+    it is gone.  Either way it is the daemon's ``[runtime]`` extra, which never
+    names torch, with
     ``--reinstall-package`` so an unchanged version number still gets the new
     source.  ``None`` when nothing is installed yet.  May probe and download,
     so call it on a worker thread.
@@ -4076,9 +4197,10 @@ def daemon_update_command(
         return resolve_daemon_install_command(
             python, source=source, runner=runner, downloader=downloader,
             on_log=on_log, cancel=cancel)
-    if not (os.path.exists(venv_python()) and os.path.exists(uv_binary())):
+    if not os.path.exists(venv_python()):
         return None
-    return uv_install_command(uv_binary(), venv_python(), extra="runtime", source=source,
+    uv = find_uv() or ensure_uv(downloader=downloader, on_log=on_log, cancel=cancel)
+    return uv_install_command(uv, venv_python(), extra="runtime", source=source,
                               reinstall=(DAEMON_DIST_NAME,))
 
 
@@ -4096,18 +4218,27 @@ def install_daemon_source(path: str) -> Dict[str, Any]:
         return check
 
     dest = bundled_daemon_dir()
+    work = None
     try:
-        if os.path.abspath(path) == os.path.abspath(dest):
+        if os.path.realpath(path) == os.path.realpath(dest):
             return {"ok": True, "path": dest, "copied": False, "error": None}
-        import shutil  # noqa: PLC0415
-
-        if os.path.isdir(dest):
-            shutil.rmtree(dest)
+        # Copied in full before the old folder goes: the source can lie inside
+        # it, as in a zip extracted one level too deep.
+        work = tempfile.mkdtemp(prefix=".daemon-", dir=os.path.dirname(dest))
+        new, old = os.path.join(work, "new"), os.path.join(work, "old")
         shutil.copytree(
-            path, dest,
+            path, new,
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo",
                                           ".git", ".pytest_cache", "*.egg-info"),
         )
+        if os.path.isdir(dest):
+            os.rename(dest, old)
+        try:
+            os.rename(new, dest)
+        except OSError:
+            if os.path.isdir(old):
+                os.rename(old, dest)
+            raise
         return {"ok": True, "path": dest, "copied": True, "error": None}
     except Exception as exc:  # noqa: BLE001
         # Read-only plug-in directory (a packaged or shared install): remember
@@ -4120,6 +4251,9 @@ def install_daemon_source(path: str) -> Dict[str, Any]:
             return {"ok": False, "path": path,
                     "error": "Could not copy it (%s) and could not remember "
                              "it either (%s)." % (exc, inner)}
+    finally:
+        if work is not None:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 def _remember_daemon_source(path: str) -> None:

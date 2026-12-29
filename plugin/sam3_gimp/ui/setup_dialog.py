@@ -440,13 +440,16 @@ class _Worker:
     another runs can be queued rather than dropped (:meth:`queue`).
 
     ``alive`` says whether the dialog still exists; once it does not, ``done``
-    callbacks are skipped and nothing queued starts.
+    callbacks are skipped and nothing queued starts.  ``idle`` is called when a
+    job has finished and no other follows.
     """
 
-    def __init__(self, alive: Callable[[], bool] = lambda: True) -> None:
+    def __init__(self, alive: Callable[[], bool] = lambda: True,
+                 idle: Callable[[], Any] = lambda: None) -> None:
         self._thread: Optional[threading.Thread] = None
         self._running = False
         self._alive = alive
+        self._idle = idle
         self._queued: List[Tuple[Callable[[], Any], Callable[[Any, Optional[BaseException]], Any]]] = []
         self.cancel = threading.Event()
 
@@ -492,6 +495,8 @@ class _Worker:
             if self._queued and not self._running:
                 fn, then = self._queued.pop(0)
                 self.start(fn, then)
+            if not self._running:
+                self._idle()
         return False
 
     def queue(self, fn: Callable[[], Any], done: Callable[[Any, Optional[BaseException]], Any]) -> bool:
@@ -539,7 +544,7 @@ class SetupDialog(Gtk.Dialog):
         # schedule on the GTK loop checks this first: writing into destroyed
         # widgets is a stream of Gtk-CRITICALs at best.
         self._closed = False
-        self._worker = _Worker(alive=lambda: not self._closed)
+        self._worker = _Worker(alive=lambda: not self._closed, idle=self._update_buttons)
         self._report: Optional[bootstrap.EnvironmentReport] = None
         self._plan: Optional[bootstrap.InstallPlan] = None
         self._token_ok = False
@@ -667,6 +672,7 @@ class SetupDialog(Gtk.Dialog):
         adv_box.pack_start(self._force_check, False, False, 0)
 
         self._weights_check = Gtk.CheckButton(label="Also download the SAM 3 weights (needs a HuggingFace token)")
+        self._weights_check.connect("toggled", lambda *_a: self.refresh())
         adv_box.pack_start(self._weights_check, False, False, 0)
 
         # The daemon's idle exit was fixed at 30 minutes in code.  Small
@@ -974,12 +980,11 @@ class SetupDialog(Gtk.Dialog):
         self._python_probe = result
         summary = bootstrap.describe_interpreter(result)
         problems = bootstrap.interpreter_problems(result)
-        # torch is the one thing we cannot install for them; everything else is
-        # either fixable in place or merely a warning.
+        # Python itself, torch and torchvision are what Setup cannot change for
+        # them; the rest is fixable in place or merely a warning.
         # transformers is as fatal as torch: without it every encode fails with
         # engine_unavailable, which the user only discovers after prompting.
-        fatal = (not result.get("ok") or not result.get("torch")
-                 or not result.get("transformers"))
+        fatal = not bootstrap.interpreter_can_load(result)
         text = "<b>%s</b>" % GLib.markup_escape_text(summary)
         if problems:
             text += "\n" + "\n".join(
@@ -1387,7 +1392,10 @@ class SetupDialog(Gtk.Dialog):
         """Re-probe the filesystem and redraw.  Cheap; safe to call often."""
         forced = self._device_combo.get_active_id() if hasattr(self, "_device_combo") else "auto"
         if forced and forced != "auto":
-            accel = bootstrap.Accelerator(forced, "chosen in Advanced")
+            # What detection learned about the GPU still picks the CUDA build.
+            found = self._detected_accel
+            known = found.detail if found is not None and found.kind == forced else {}
+            accel = bootstrap.Accelerator(forced, "chosen in Advanced", dict(known))
         else:
             if self._detected_accel is None and not self._detect_accelerator():
                 return              # detecting on the worker; it calls refresh() again
@@ -1400,6 +1408,7 @@ class SetupDialog(Gtk.Dialog):
         self._report = report
         # Shown (and only shown) when there is nothing to install *from*.
         self._refresh_daemon_source()
+        self._refresh_weights_page()
 
         try:
             self._plan = bootstrap.build_install_plan(
@@ -1414,19 +1423,20 @@ class SetupDialog(Gtk.Dialog):
             self._env_summary.set_markup(
                 "<b>Cannot install yet: the daemon source is missing.</b>"
             )
-            self._install_button.set_sensitive(False)
+            self._show_plan_warnings([])
+            self._update_buttons()
             return
         except bootstrap.UnsupportedPlatform as exc:
             # No torch wheels for this host (an Intel Mac, a 32-bit box).  Say so
             # up front instead of after a long, doomed resolve; the existing-
             # environment row below stays usable for a daemon running elsewhere.
             self._plan = None
+            # The summary is one line, cut in the middle; the reason needs more.
             self._env_summary.set_markup(
-                "<b>Setup cannot build an environment on this computer.</b>\n"
-                "<span alpha='70%%'>%s</span>" % GLib.markup_escape_text(str(exc))
-            )
+                "<b>Setup cannot build an environment on this computer.</b>")
+            self._show_plan_warnings([str(exc)])
             self._install_button.set_label("Not available here")
-            self._install_button.set_sensitive(False)
+            self._update_buttons()
             return
 
         self._env_summary.set_markup(
@@ -1447,18 +1457,8 @@ class SetupDialog(Gtk.Dialog):
             self._install_button.set_label("Resume install")
         else:
             self._install_button.set_label("Install")
-        self._install_button.set_sensitive(bool(pending) and not self._worker.busy)
-
-        warnings = list(getattr(self._plan, "warnings", []) or [])
-        if warnings:
-            self._plan_warnings.set_markup(
-                "\n".join("\u26a0 " + GLib.markup_escape_text(w) for w in warnings))
-            self._plan_warnings.show()
-        else:
-            self._plan_warnings.hide()
-
-        can_update = report.env_ready and not self._worker.busy
-        self._update_button.set_sensitive(can_update)
+        self._show_plan_warnings(list(getattr(self._plan, "warnings", []) or []))
+        self._update_buttons()
         self._update_button.set_tooltip_text(
             "Reinstall the daemon from the copy this plug-in ships (version %s, build %s) "
             "into the environment in use, leaving torch alone, then stop the running "
@@ -1466,7 +1466,24 @@ class SetupDialog(Gtk.Dialog):
             % (bootstrap.bundled_daemon_version() or "?", bootstrap.bundled_daemon_build() or "?")
         )
 
-        # weights page
+    def _show_plan_warnings(self, warnings: List[str]) -> None:
+        self._plan_warnings.set_markup(
+            "\n".join("\u26a0 " + GLib.markup_escape_text(w) for w in warnings))
+        self._plan_warnings.set_visible(bool(warnings))
+
+    def _update_buttons(self) -> None:
+        """Enable what can be pressed now.  Runs on every refresh and when the
+        worker falls idle: a refresh made while it was busy left them off."""
+        if self._report is None or self._detecting:
+            return
+        idle = not self._worker.busy
+        ready = idle and self._report.env_ready
+        self._install_button.set_sensitive(idle and bool(self._pending_steps()))
+        self._update_button.set_sensitive(ready)
+        self._download_button.set_sensitive(ready and self._token_ok)
+
+    def _refresh_weights_page(self) -> None:
+        report = self._report
         local = bootstrap.local_weights_path()
         if local:
             found = bootstrap.inspect_local_weights(local)
@@ -1485,16 +1502,13 @@ class SetupDialog(Gtk.Dialog):
                 "<span alpha='70%'>The daemon still runs in stub mode without them, "
                 "which is useful for testing the UI but returns synthetic masks.</span>"
             )
-        self._download_button.set_sensitive(
-            self._token_ok and report.env_ready and not self._worker.busy
-        )
 
     def _detect_accelerator(self) -> bool:
         """Fill ``_detected_accel``; False while that is still under way.
 
         Detection that starts no process -- a forced device, a Mac, no
         ``nvidia-smi`` on the PATH -- is answered here and now.  Running
-        ``nvidia-smi`` is not: two runs of up to 15 s each would hold the GTK
+        ``nvidia-smi`` is not: three runs of up to 15 s each would hold the GTK
         thread while Setup opens.  That goes to the worker,
         the summary says "Checking", and the result comes back to refresh().
         """
@@ -1545,6 +1559,15 @@ class SetupDialog(Gtk.Dialog):
     def _on_install_clicked(self, _button: Gtk.Button) -> None:
         if self._worker.busy or self._plan is None:
             return
+        weights = [step for step in self._pending_steps() if step.key == "weights"]
+        token = self._token_env()
+        if weights and not token:
+            self._notebook.set_current_page(1)
+            self._set_status("Check a HuggingFace token here first, or untick “Also "
+                             "download the SAM 3 weights” under Advanced.")
+            return
+        for step in weights:
+            step.env.update(token)  # this step only: nothing else that runs sees it
         if self._force_check.get_active():
             bootstrap.clear_state()
         plan = self._plan
@@ -1575,7 +1598,13 @@ class SetupDialog(Gtk.Dialog):
             _restart_daemon_for_new_code(wait=15.0)
             return installer.run()
 
-        self._worker.start(run, self._on_install_done, cancel=cancel)
+        def _done(outcome: Any, error: Optional[BaseException]) -> bool:
+            self._on_install_done(outcome, error)
+            if weights and error is None and outcome is not None and outcome.ok:
+                self._token_entry.set_text("")  # the download has used it
+            return False
+
+        self._worker.start(run, _done, cancel=cancel)
 
     def _on_cancel_clicked(self, *_args: Any) -> None:
         self._worker.request_cancel()
@@ -1861,11 +1890,14 @@ class SetupDialog(Gtk.Dialog):
         self.refresh()
         return False
 
+    def _token_env(self) -> Dict[str, str]:
+        """The checked token for a child process; empty when there is none."""
+        token = self._token_entry.get_text().strip() if self._token_ok else ""
+        return {"HF_TOKEN": token, "HUGGING_FACE_HUB_TOKEN": token} if token else {}
+
     def _on_download_weights(self, _button: Gtk.Button) -> None:
-        if self._worker.busy or self._report is None or not self._token_ok:
-            return
-        token = self._token_entry.get_text().strip()
-        if not token:
+        env = self._token_env()
+        if self._worker.busy or self._report is None or not env:
             return
         # The environment the daemon runs in -- the user's own, when they
         # chose one -- not the managed venv, which they may not have at all.
@@ -1889,7 +1921,7 @@ class SetupDialog(Gtk.Dialog):
             on_progress=lambda frac, msg: self._idle(self._set_progress, frac, msg),
             cancel=cancel,
             journal=False,  # the token flow is per-run; the install's journal stays as it is
-            env={"HF_TOKEN": token, "HUGGING_FACE_HUB_TOKEN": token},
+            env=env,
         )
         def _done(outcome: Any, error: Optional[BaseException]) -> bool:
             self._on_install_done(outcome, error, ready="SAM 3 weights downloaded.")

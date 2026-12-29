@@ -50,7 +50,9 @@
 
 .PARAMETER CudaIndex
     PyTorch wheel index used by -Torch -Accelerator cuda. Default is the cu130
-    channel. The cpu flavour always uses the /whl/cpu channel.
+    channel, or cu126 for a GPU older than the CUDA 13.0 wheels support (compute
+    capability below 7.5, such as the GTX 10 series; needs driver 528.33 or
+    newer). The cpu flavour always uses the /whl/cpu channel.
 
 .PARAMETER PythonVersion
     Interpreter version uv provisions for the venv. Default 3.11, the same pin
@@ -58,7 +60,8 @@
 
 .PARAMETER Clean
     Delete the target sam3_gimp directory before copying, rather than merging
-    into it. Use after renaming or removing plug-in modules.
+    into it. Use after renaming or removing plug-in modules. Refused when the
+    source and the target are the same directory or one is inside the other.
 
 .PARAMETER DryRun
     Report what would happen and change nothing.
@@ -83,7 +86,7 @@ param(
     [switch] $Torch,
     [ValidateSet('cuda', 'cpu')]
     [string] $Accelerator = 'cuda',
-    [string] $CudaIndex = 'https://download.pytorch.org/whl/cu130',
+    [string] $CudaIndex = '',
     [string] $PythonVersion = '3.11',
     [switch] $Clean,
     [switch] $DryRun
@@ -124,6 +127,11 @@ $UvSha256   = @{
 # torch and torchvision as every accelerator extra in _daemon\pyproject.toml
 # pins them; mirrors bootstrap.TORCH_REQUIREMENTS.
 $TorchRequirements = @('torch==2.13.0', 'torchvision==0.28.0')
+# The two CUDA builds and the compute capability that decides between them;
+# mirrors bootstrap.torch_index_url.
+$CudaIndexUrl      = 'https://download.pytorch.org/whl/cu130'
+$CudaOldGpuUrl     = 'https://download.pytorch.org/whl/cu126'
+$CudaMinCapability = [version] '7.5'
 # Variables that would point uv or pip at another package index, a mirror or a
 # configuration file; mirrors bootstrap._INDEX_OVERRIDE_VARS.  Every uv call
 # passes --no-config, but uv still reads these (UV_CONFIG_FILE even overrides
@@ -234,6 +242,15 @@ function Install-Plugin {
     $target = Join-Path $TargetRoot $PluginName
 
     if ($CleanFirst -and (Test-Path -LiteralPath $target)) {
+        # Removing the target would remove the source with it.
+        $paths = $ExecutionContext.SessionState.Path
+        $from  = $paths.GetUnresolvedProviderPathFromPSPath($SourceDir).TrimEnd('\') + '\'
+        $to    = $paths.GetUnresolvedProviderPathFromPSPath($target).TrimEnd('\') + '\'
+        $ignoreCase = [System.StringComparison]::OrdinalIgnoreCase
+        if ($from.StartsWith($to, $ignoreCase) -or $to.StartsWith($from, $ignoreCase)) {
+            Fail "-Clean would delete the plug-in source: $SourceDir overlaps $target." `
+                 "Run this script from a copy outside the plug-ins directory, or leave out -Clean."
+        }
         Write-Info "removing existing $target"
         if (-not $Simulate) { Remove-Item -LiteralPath $target -Recurse -Force }
     }
@@ -395,17 +412,42 @@ function Find-SystemPython {
     return $null
 }
 
+function Get-CudaIndex {
+    <#  The CUDA build this GPU can run, chosen as the Setup dialog chooses it.
+        With several GPUs the newest decides; without an answer from nvidia-smi
+        it is the CUDA 13.0 build. #>
+    $newest = $null
+    $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if ($smi) {
+        try {
+            foreach ($line in @(& $smi.Source '--query-gpu=compute_cap' '--format=csv,noheader')) {
+                if ("$line".Trim() -match '^\d+\.\d+$') {
+                    $capability = [version] "$line".Trim()
+                    if (($null -eq $newest) -or ($capability -gt $newest)) { $newest = $capability }
+                }
+            }
+        }
+        catch { Write-Warn2 "nvidia-smi did not run: $($_.Exception.Message)" }
+    }
+    if (($null -ne $newest) -and ($newest -lt $CudaMinCapability)) {
+        Write-Info "GPU compute capability $newest is too old for CUDA 13.0; using CUDA 12.6"
+        return $CudaOldGpuUrl
+    }
+    return $CudaIndexUrl
+}
+
 function Test-TorchMarker {
-    <#  Does the venv already hold torch for this accelerator, at today's pins?
+    <#  Does the venv already hold this torch build, at today's pins?
         The marker is the one the Setup dialog reads and writes
         (bootstrap.torch_marker_file), so the two routes agree about it. #>
-    param([string] $Venv, [string] $Extra)
+    param([string] $Venv, [string] $Extra, [string] $Index)
 
     $marker = Join-Path $Venv 'sam3-gimp-torch.json'
     if (-not (Test-Path -LiteralPath $marker)) { return $false }
     try {
         $data = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
-        return ($data.extra -eq $Extra) -and ((@($data.requirements) -join ' ') -eq ($TorchRequirements -join ' '))
+        return ($data.extra -eq $Extra) -and ($data.index_url -eq $Index) -and
+            ((@($data.requirements) -join ' ') -eq ($TorchRequirements -join ' '))
     }
     catch {
         return $false
@@ -484,8 +526,10 @@ function New-Sam3Venv {
     if (-not $uv) { $uv = Install-Uv -BaseDir $BaseDir -Simulate:$Simulate }
     $haveUv = [bool] ($uv -and (Test-Path -LiteralPath $uv))
     # The package cache the Setup dialog uses too, so neither route downloads
-    # torch a second time.
+    # torch a second time, and beside it the Python that uv downloads, so that
+    # deleting $BaseDir removes everything.
     $env:UV_CACHE_DIR = Join-Path $BaseDir 'cache\uv'
+    $env:UV_PYTHON_INSTALL_DIR = Join-Path $BaseDir 'python'
 
     if (Test-Path -LiteralPath $venvPython) {
         Write-Info "reusing existing venv at $venv"
@@ -523,13 +567,19 @@ function New-Sam3Venv {
     # offers the best version, which uv documents as open to dependency
     # confusion.
     if ($WithTorch) {
-        $index = if ($Accelerator -eq 'cuda') { $CudaIndex } else { 'https://download.pytorch.org/whl/cpu' }
-        if (Test-TorchMarker -Venv $venv -Extra $Accelerator) {
+        $index = if ($Accelerator -ne 'cuda') { 'https://download.pytorch.org/whl/cpu' }
+                 elseif ($CudaIndex) { $CudaIndex }
+                 else { Get-CudaIndex }
+        if (Test-TorchMarker -Venv $venv -Extra $Accelerator -Index $index) {
             Write-Info "torch for $Accelerator is already installed"
         }
         else {
             Write-Step "Installing torch ($Accelerator) from $index (multi-gigabyte download)"
             if (-not $Simulate) {
+                # An install that fails halfway can leave no torch at all, and
+                # the old marker would vouch for the one that is gone.
+                $marker = Join-Path $venv 'sam3-gimp-torch.json'
+                if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force }
                 if ($haveUv) {
                     # --reinstall-package: 2.13.0+cpu satisfies torch==2.13.0, so
                     # without it switching to CUDA would keep the CPU build.

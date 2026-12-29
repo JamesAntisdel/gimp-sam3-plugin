@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 
 import pytest
@@ -25,7 +26,8 @@ def _dialog_module():
 
 
 SERVING = {"ok": True, "python_version": "3.12.10", "torch": "2.10.0+cu128",
-           "cuda": True, "device_name": "RTX 2080 Ti", "capability": [7, 5],
+           "torchvision": "0.25.0+cu128", "cuda": True, "device_name": "RTX 2080 Ti",
+           "capability": [7, 5],
            "transformers": "5.16.1", "sam3gimpd": "0.1.1"}
 
 
@@ -192,6 +194,137 @@ def test_close_stops_the_install_and_nothing_touches_the_dead_window(sam3_home, 
 
 
 # --------------------------------------------------------------------------- #
+# what the Install button does
+# --------------------------------------------------------------------------- #
+def _finished_environment(bs):
+    for path in (bs.uv_binary(), bs.venv_python(), bs.sam3d_executable()):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+    with open(bs.uv_version_file(), "w") as fh:
+        fh.write(bs.UV_VERSION)
+    bs._write_torch_marker("cpu", bs.torch_index_url("cpu"))
+    bs._write_daemon_marker("runtime")
+
+
+def test_also_download_the_weights_adds_the_download_to_the_install(sam3_home, monkeypatch):
+    sd = _dialog_module()
+    bs = sd.bootstrap
+    monkeypatch.setenv("SAM3_FORCE_DEVICE", "cpu")
+    monkeypatch.delenv("HF_HOME", raising=False)
+    _finished_environment(bs)
+    ran = []
+
+    class Records(bs.CommandRunner):
+        def run(self, argv, **kw):
+            ran.append((list(argv), dict(kw.get("env") or {})))
+            return bs.CommandResult(list(argv), 0, ["ok"])
+
+    monkeypatch.setattr(bs, "CommandRunner", Records)
+    monkeypatch.setattr(bs, "validate_hf_token", lambda t, **k: {"ok": True, "message": "ok"})
+    monkeypatch.setattr(bs, "check_gated_access", lambda t, **k: {"ok": True, "message": "ok"})
+    monkeypatch.setattr(sd, "_restart_daemon_for_new_code", lambda **k: None)
+    monkeypatch.setattr(sd.SetupDialog, "_show_error", lambda self, t, m: None)
+    dlg = sd.SetupDialog()
+    try:
+        _wait_idle(dlg, 5)
+        assert "weights" not in dlg._plan.keys
+        dlg._weights_check.set_active(True)
+        assert "weights" in dlg._plan.keys and dlg._install_button.get_sensitive()
+
+        # Without a token the download can only fail: say so, and run nothing.
+        dlg._install_button.clicked()
+        _wait_idle(dlg, 5)
+        assert ran == []
+        assert dlg._notebook.get_current_page() == 1
+        assert "token" in dlg._status.get_text()
+
+        token = "hf_" + "a" * 30
+        dlg._token_entry.set_text(token)
+        dlg._on_check_token()
+        _wait_idle(dlg, 5)
+        dlg._install_button.clicked()
+        _wait_idle(dlg, 5)
+        _pump(0.1)
+        downloads = [env for argv, env in ran if "download" in argv]
+        assert [env.get("HF_TOKEN") for env in downloads] == [token]
+        others = [env for argv, env in ran if "download" not in argv]
+        assert others and not any("HF_TOKEN" in env for env in others)
+        assert dlg._token_entry.get_text() == ""
+    finally:
+        dlg.destroy()
+
+
+def test_buttons_come_back_when_the_running_job_ends(sam3_home, monkeypatch):
+    """A refresh while Doctor runs finds the worker busy and turns Install
+    and Update off."""
+    sd = _dialog_module()
+    bs = sd.bootstrap
+    monkeypatch.setenv("SAM3_FORCE_DEVICE", "cpu")
+    _finished_environment(bs)
+    release = threading.Event()
+    monkeypatch.setattr(bs, "run_doctor",
+                        lambda **k: release.wait(5) and {"local": {}, "daemon": None})
+    dlg = sd.SetupDialog(page="doctor")
+    try:
+        _pump(0.3)
+        assert dlg._worker.busy
+        dlg._force_check.set_active(True)
+        assert not dlg._install_button.get_sensitive()
+        assert not dlg._update_button.get_sensitive()
+        release.set()
+        _wait_idle(dlg, 5)
+        _pump(0.1)
+        assert dlg._install_button.get_sensitive()
+        assert dlg._update_button.get_sensitive()
+    finally:
+        release.set()
+        dlg.destroy()
+
+
+def test_an_unsupported_computer_reads_the_whole_reason(sam3_home, monkeypatch):
+    """The summary line is ellipsized; the way out is at the end of it."""
+    sd = _dialog_module()
+    bs = sd.bootstrap
+    monkeypatch.setenv("SAM3_FORCE_DEVICE", "cpu")
+    reason = bs.platform_blocker("Darwin", "x86_64")
+
+    def refuse(**_kw):
+        raise bs.UnsupportedPlatform(reason)
+
+    monkeypatch.setattr(bs, "build_install_plan", refuse)
+    dlg = sd.SetupDialog()
+    try:
+        _wait_idle(dlg, 5)
+        assert reason in dlg._plan_warnings.get_text()
+        assert dlg._plan_warnings.get_visible() and dlg._plan_warnings.get_line_wrap()
+        assert reason not in dlg._env_summary.get_text()
+        assert not dlg._install_button.get_sensitive()
+        assert dlg._weights_summary.get_text(), "the weights page was left empty"
+    finally:
+        dlg.destroy()
+
+
+def test_choosing_cuda_keeps_what_detection_learned(sam3_home, monkeypatch):
+    """Advanced > CUDA on a GTX 1080 must not go back to the build without
+    code for it."""
+    sd = _dialog_module()
+    bs = sd.bootstrap
+    found = bs.Accelerator("cuda", "nvidia-smi", {
+        "compute_capability": (6, 1), "driver_version": "581.57",
+        "platform": "windows", "machine": "x86_64"})
+    monkeypatch.setattr(bs, "detect_accelerator", lambda **k: found)
+    dlg = sd.SetupDialog()
+    try:
+        _wait_idle(dlg, 5)
+        assert dlg._plan.index_url == bs.CUDA_OLD_GPU_INDEX_URL
+        dlg._device_combo.set_active_id("cuda")
+        assert dlg._plan.accelerator.reason == "chosen in Advanced"
+        assert dlg._plan.index_url == bs.CUDA_OLD_GPU_INDEX_URL
+    finally:
+        dlg.destroy()
+
+
+# --------------------------------------------------------------------------- #
 # the weights download in the user's own environment
 # --------------------------------------------------------------------------- #
 def test_weights_download_runs_in_the_chosen_environment(sam3_home, monkeypatch, tmp_path):
@@ -259,6 +392,30 @@ def test_a_recorded_folder_without_the_tracker_is_explained(sam3_home, tmp_path)
         text = dlg._local_status.get_text()
         assert str(tmp_path) in text and "convert the sam3.pt again" in text
         assert "not on this computer" in dlg._weights_summary.get_text()
+    finally:
+        dlg.destroy()
+
+
+@pytest.mark.parametrize("change,reason", [
+    ({"python_version": "3.9.18"}, "Python 3.9.18 is too old"),
+    ({"torchvision": None}, "torchvision is missing"),
+])
+def test_an_environment_that_cannot_load_sam3_is_not_offered(sam3_home, monkeypatch, tmp_path,
+                                                             change, reason):
+    sd = _dialog_module()
+    monkeypatch.setenv("SAM3_FORCE_DEVICE", "cpu")
+    py = tmp_path / "python"
+    py.write_text("")
+    monkeypatch.setattr(sd.bootstrap, "probe_interpreter",
+                        lambda p, **k: dict(SERVING, path=p, **change))
+    dlg = sd.SetupDialog()
+    try:
+        dlg._python_chooser.set_filename(str(py))
+        dlg._on_check_python()
+        _wait_idle(dlg, 5)
+        _pump(0.1)
+        assert reason in dlg._python_status.get_text()
+        assert not dlg._python_use_button.get_sensitive()
     finally:
         dlg.destroy()
 

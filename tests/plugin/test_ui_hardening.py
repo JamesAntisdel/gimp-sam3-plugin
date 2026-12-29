@@ -747,7 +747,8 @@ def _weights_ready(sd, monkeypatch, tmp_path):
     py.write_text("")
     L.set_configured_python(str(py), has_daemon=True)
     monkeypatch.setattr(bs, "probe_interpreter", lambda p, **k: dict(
-        ok=True, python_version="3.12.10", torch="2.10.0", cuda=False, transformers="5.16.1",
+        ok=True, python_version="3.12.10", torch="2.10.0", torchvision="0.25.0", cuda=False,
+        transformers="5.16.1",
         sam3gimpd="0.1.1", path=p))
     checked = []
 
