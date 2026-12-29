@@ -189,12 +189,14 @@ class TestChildWorkingDirectory:
             "import os, json; print(json.dumps({'v': os.environ.get('PYTHONSAFEPATH')}))")
         assert report["v"] == "1"
 
-    def test_children_do_not_inherit_gimps_pythonhome(self, sam3_home, monkeypatch):
-        """GIMP on macOS sets it to its own Python, where a child running
-        another one finds no standard library."""
-        monkeypatch.setenv("PYTHONHOME", str(sam3_home / "gimps-python"))
+    @pytest.mark.parametrize("name", ["PYTHONHOME", "PYTHONPATH"])
+    def test_children_do_not_inherit_gimps_python(self, sam3_home, monkeypatch, name):
+        """GIMP on macOS points PYTHONHOME at its own Python, where a child
+        running another one finds no standard library.  The daemon gets
+        neither, so Setup must not find packages through them."""
+        monkeypatch.setenv(name, str(sam3_home / "gimps-python"))
         report = _child_report(
-            "import os, json; print(json.dumps({'v': os.environ.get('PYTHONHOME')}))")
+            "import os, json; print(json.dumps({'v': os.environ.get(%r)}))" % name)
         assert report["v"] is None
 
     def test_uv_keeps_its_cache_and_python_in_the_base_dir(self, sam3_home, monkeypatch):

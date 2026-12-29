@@ -906,6 +906,31 @@ def test_use_this_daemon_stops_the_local_one_off_the_gtk_thread(sam3_home, monke
 
 
 # -- Reinstall stops the daemon before it rebuilds the environment ----------- #
+def test_a_daemon_that_is_still_starting_is_stopped_too(sam3_home, monkeypatch):
+    """It holds the environment's files open before it has a runtime.json."""
+    sd = _sd()
+    launcher = sd.launcher_mod
+    info = {"pid": 4242}
+    answers = [None, None, info]
+    stopped = []
+    monkeypatch.setattr(launcher, "read_runtime_info",
+                        lambda *_a: answers.pop(0) if answers else info)
+    monkeypatch.setattr(launcher, "lock_holder_pid", lambda: 4242)
+    monkeypatch.setattr(launcher, "_daemon_process", lambda pid, not_after: True)
+    monkeypatch.setattr(launcher, "pid_alive", lambda _pid: not stopped)
+    monkeypatch.setattr(launcher, "shutdown_daemon",
+                        lambda found, grace_ms: stopped.append(found) or True)
+    sd._restart_daemon_for_new_code(wait=5.0)
+    assert stopped == [info]
+
+
+def test_nothing_is_waited_for_when_no_daemon_is_starting(sam3_home):
+    sd = _sd()
+    started = time.monotonic()
+    sd._restart_daemon_for_new_code(wait=5.0)
+    assert time.monotonic() - started < 2.0
+
+
 def test_reinstall_stops_the_daemon_before_the_install_runs(sam3_home, monkeypatch):
     """Windows keeps a running daemon's interpreter and DLLs locked, so a venv
     rebuilt underneath it is left half-deleted."""

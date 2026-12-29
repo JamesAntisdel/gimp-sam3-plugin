@@ -114,10 +114,8 @@ def test_uploading_identical_pixels_hits_the_cache():
 def test_session_records_the_geometry_a_result_needs():
     """Masks come back in uploaded-image space, so the canvas is the image.
 
-    This asserted a square 1008x1008 canvas, which described a squash the
-    processor does not perform: SAM 3 resizes preserving aspect ratio and pads.
-    Asking post_process for target_sizes equal to the uploaded image makes it
-    undo both, so the transform is the identity.
+    SAM 3 squashes the image onto a square; the engines resize each mask from
+    it straight to the image's own size, so the transform is the identity.
     """
     cache = SessionCache()
     session, _ = cache.get_or_create(pixels(64, 48), 64, 48)

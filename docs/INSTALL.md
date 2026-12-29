@@ -288,7 +288,7 @@ On the **Install** tab, open **Use an existing Python environment**:
    There is no upper limit: 3.14 is as welcome as 3.11, and the daemon is tested on both.
 3. If it says **sam3gimpd not installed**, press **Install sam3gimpd here**. That installs the
    daemon from the plug-in folder together with its `[runtime]` libraries — `transformers`
-   and a few small ones, **never torch** — so whatever PyTorch you already have is left
+   and a few small ones, **never torch or torchvision** — so whatever PyTorch you already have is left
    exactly as it is.
 4. Press **Use this environment**. The choice is saved to
    `%LOCALAPPDATA%\sam3-gimp\settings.json` and used from then on.
@@ -335,7 +335,8 @@ and reach it through an SSH tunnel:
    ```
 
    `--idle-ttl 0` keeps it running until you stop it; without it, it exits after 30 idle
-   minutes. Its `runtime.json`, in that machine's `sam3-gimp` data directory
+   minutes. To keep it running after you log out, start it with `nohup sam3gimpd serve … &`.
+   Its `runtime.json`, in that machine's `sam3-gimp` data directory
    (`~/.local/share/sam3-gimp` on Linux), holds the bearer token.
 2. On the GIMP machine, open the tunnel and leave it open while you work (Windows 10 and 11
    include the `ssh` command):
@@ -445,7 +446,7 @@ re-render instantly with no round trip.
 
 | Setting | What it does | Change it when |
 |---|---|---|
-| **Score threshold** (0–1) | How sure the model must be to keep a match. | **Lower it (0.15–0.25) when you only get part of the object.** SAM 3 often returns one object as several partial matches; a high threshold keeps just the best fragment. Raise it when unrelated things get selected. |
+| **Score threshold** (0–1) | How sure the model must be to keep a match. Text prompts only: a clicked point's candidates are always all listed. | **Lower it (0.15–0.25) when you only get part of the object.** SAM 3 often returns one object as several partial matches; a high threshold keeps just the best fragment. Raise it when unrelated things get selected. |
 | **Mask threshold** (1–255) | How much of each mask to keep. 128 is the model's own edge. | Lower (≈90) for a fatter selection that fills holes; raise (≈170) when it bleeds into the background. |
 | **Max instances** (1–256) | Upper bound on matches a text prompt returns, best first. Default 64. | Raise for crowded scenes ("every window"). The status line says when the daemon had to drop matches. The model itself never finds more than about 200. |
 | **Use visible projection** | On: segment what you see, all layers combined. Off: the active layer only. | Turn off to segment one layer while others are visible. |
@@ -614,6 +615,9 @@ something you do not remember choosing.
 After a selection Apply the status line reports the selection's bounds (*Selection now: …*),
 and every Apply writes one line per stage to `plugin.log` with the selection bounds after
 it, so the log shows at which step a mask went missing. Send those lines with a bug report.
+
+A mask with no pixel at the **Mask threshold** is left out: the status line says how many were,
+and a scripted run where none is left fails without touching the image. Lower the threshold.
 
 ### Where the logs are
 

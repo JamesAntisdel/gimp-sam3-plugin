@@ -287,9 +287,9 @@ class Affine(namedtuple("Affine", "scale_x scale_y offset_x offset_y")):
     """The daemon's ``canvas_from_image`` transform (API §5).
 
     ``canvas = image * scale + offset``.  Built from whatever the daemon
-    reports; the reference processor squashes anisotropically onto 1008x1008,
-    but a letterboxing processor would set non-zero offsets and a client that
-    assumed otherwise would misplace every mask.
+    reports: the identity today, but a processor whose masks came back scaled
+    or letterboxed would say so here, and a client that assumed otherwise
+    would misplace every mask.
     """
 
     __slots__ = ()

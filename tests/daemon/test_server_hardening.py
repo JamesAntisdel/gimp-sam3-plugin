@@ -1222,6 +1222,21 @@ def test_a_tilde_in_runtime_file_is_expanded(serve_cli, tmp_path, monkeypatch):
     assert published == [str(tmp_path / "user" / "rt" / "runtime.json")]
 
 
+def test_a_tilde_in_log_file_is_expanded(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    logger = logging.getLogger("sam3gimpd")
+    before = list(logger.handlers)
+    try:
+        written = cli.setup_logging(log_file=os.path.join("~", "logs", "x.log"), stderr=False)
+        assert written == str(tmp_path / "logs" / "x.log") and os.path.exists(written)
+    finally:
+        for handler in list(logger.handlers):
+            if handler not in before:
+                logger.removeHandler(handler)
+                handler.close()
+
+
 # --------------------------------------------------------------------------- #
 # signals: during start-up, under nohup, and Ctrl-C on Windows
 # --------------------------------------------------------------------------- #

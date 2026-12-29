@@ -308,7 +308,7 @@ for an install to fail. **The bootstrap flow is a design pillar.**
 1. First run detects no environment at `%LOCALAPPDATA%\sam3-gimp\`.
 2. The Setup dialog downloads `uv` (one exe, checked against its published SHA-256), creates a
    venv with a pinned Python, installs PyTorch from the PyTorch wheel index (`torch==2.13.0`,
-   `torchvision==0.28.0`; CUDA 13.0, ROCm 7.1 or CPU builds, or PyPI on Apple Silicon), then
+   `torchvision==0.28.0`; CUDA 13.0, CUDA 12.6 for older NVIDIA cards, ROCm 7.1 or CPU builds, or PyPI on Apple Silicon), then
    installs the daemon from the plug-in's own `_daemon` folder with its `[runtime]` extra
    (`transformers` pinned exactly) — live log + progress bar inside GIMP. Idempotent and
    resumable if GIMP is closed mid-install. The daemon is never installed by name: the `sam3d`
@@ -449,6 +449,6 @@ Nothing is described as working in GIMP or on a GPU until it has run there;
 - **The daemon moved inside the plug-in.** It lives at `plugin/sam3_gimp/_daemon/` rather than
   at the top of the repository, so `plugin/sam3_gimp/` is the unit of distribution and a hand
   copy of that folder has everything Setup needs.
-- **Identity geometry.** Masks were once mapped through an anisotropic squash onto a 1008×1008
-  canvas that the processor never performed; the model canvas is now the uploaded image itself
-  (API.md §5).
+- **Identity geometry.** The processor squashes the upload onto a 1008×1008 square, and the
+  daemon resizes each mask from that square straight back to the upload's own size. The canvas
+  clients see is therefore the uploaded image itself (API.md §5).

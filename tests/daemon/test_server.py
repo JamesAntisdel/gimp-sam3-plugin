@@ -472,9 +472,8 @@ def test_upload_accepts_pixels_and_reports_the_geometry(client):
     assert body["image"] == {"width": 64, "height": 32}
     # The canvas is the uploaded image now, not a square.
     assert body["model_canvas"] == {"width": 64, "height": 32}
-    # Identity: masks are post-processed straight to the uploaded image, so
-    # there is no squash to invert. This asserted (4.0, 8.0) -- unequal scales,
-    # which silently distorted every mask on a non-square image.
+    # Identity: masks come back at the uploaded image's own size, so a client
+    # has no squash to invert.
     assert body["canvas_from_image"] == {"scale_x": 1.0, "scale_y": 1.0,
                                          "offset_x": 0.0, "offset_y": 0.0}
     assert body["state"] in (JobState.QUEUED, JobState.RUNNING, JobState.DONE)

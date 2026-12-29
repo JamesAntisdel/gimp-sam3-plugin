@@ -65,7 +65,8 @@ dependencies = []
 # variant), and the SAM 3 conversion script imports it -- so on 5.0.0 the
 # converter dies with "cannot import name 'Sam3ImageProcessor'".
 [project.optional-dependencies]
-# NVIDIA / CUDA 13.0 wheels (driver 580 or newer).  The installer does
+# NVIDIA / CUDA 13.0 wheels (driver 580 or newer; /whl/cu126 has the same
+# versions for cards older than the GTX 16 and RTX 20 series).  The installer does
 # not use this extra; it installs torch in a step of its own, confined to the
 # PyTorch index, then the daemon by path with [runtime] from PyPI only:
 #   uv pip install --python <py> --index-url https://download.pytorch.org/whl/cu130 torch==2.13.0 torchvision==0.28.0

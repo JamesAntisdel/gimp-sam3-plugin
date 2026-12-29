@@ -204,12 +204,17 @@ def _restart_daemon_for_new_code(wait: float = 0.0) -> None:
 
     ``wait`` is how many seconds to wait for its process to exit.  An install
     passes one: the daemon holds the venv's interpreter and torch's DLLs open,
-    and Windows will not replace or delete them under it.
+    and Windows will not replace or delete them under it.  A daemon that is
+    still starting gets as long to publish where it can be told to stop.
     """
     if launcher_mod is None:
         return
     try:
         info = launcher_mod.read_runtime_info()
+        deadline = time.monotonic() + wait
+        while info is None and time.monotonic() < deadline and _daemon_is_starting():
+            time.sleep(0.1)
+            info = launcher_mod.read_runtime_info()
         if info:
             stopped = launcher_mod.shutdown_daemon(info, grace_ms=0)
             deadline = time.monotonic() + wait
@@ -219,6 +224,14 @@ def _restart_daemon_for_new_code(wait: float = 0.0) -> None:
             launcher_mod.delete_runtime_file()
     except Exception:  # noqa: BLE001 -- best effort; the idle TTL is the backstop
         pass
+
+
+def _daemon_is_starting() -> bool:
+    """Does a daemon of ours hold the instance lock?  Asked when there is no
+    ``runtime.json``, which it writes once it can be reached."""
+    holder = launcher_mod.lock_holder_pid()
+    return (holder is not None
+            and launcher_mod._daemon_process(holder, not_after=None) is True)
 
 
 def remote_is_off_machine(url: str) -> bool:

@@ -2463,7 +2463,8 @@ class TestProbeInterpreter:
         """One built for another torch raises RuntimeError, not ImportError."""
         (tmp_path / "torchvision.py").write_text(
             "raise RuntimeError('operator torchvision::nms does not exist')\n")
-        monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+        monkeypatch.setattr(bs, "_PROBE_SCRIPT", "import sys; sys.path.insert(0, %r)\n%s"
+                            % (str(tmp_path), bs._PROBE_SCRIPT))
         probe = bs.probe_interpreter(sys.executable)
         assert probe["ok"] and probe["torchvision"] is None
         assert "torchvision::nms" in probe["torchvision_error"]

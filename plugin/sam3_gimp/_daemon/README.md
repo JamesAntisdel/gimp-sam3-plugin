@@ -28,6 +28,7 @@ with its `[runtime]` extra (transformers and friends), from PyPI only:
 
 ```console
 $ pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cu130    # NVIDIA, driver 580+
+$ pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cu126    # NVIDIA before GTX 16 / RTX 20
 $ pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/rocm7.1  # AMD, Linux x86_64
 $ pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cpu      # CPU only
 $ pip install torch==2.13.0 torchvision==0.28.0                                                        # Apple Silicon (macOS 14+): PyPI wheels

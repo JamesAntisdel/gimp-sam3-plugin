@@ -1804,6 +1804,9 @@ def _child_environ(env: Optional[Dict[str, Optional[str]]] = None) -> Dict[str, 
     # GIMP on macOS sets it to its own Python's directory, where any other
     # interpreter fails to find its standard library and exits at once.
     full.pop("PYTHONHOME", None)
+    # The daemon does not get it either, so a package found only there must
+    # not count as installed.
+    full.pop("PYTHONPATH", None)
     # uv's cache and the Python it downloads stay in the base directory, so
     # deleting that removes everything.
     full["UV_CACHE_DIR"] = os.path.join(cache_dir(), "uv")

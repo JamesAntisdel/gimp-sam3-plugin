@@ -263,10 +263,8 @@ def test_upload_reports_the_documented_geometry(uploaded):
     _cl, accepted = uploaded
     assert len(accepted.image_id) == 32
     assert accepted.image.width == UPLOAD_W and accepted.image.height == UPLOAD_H
-    # The canvas is the uploaded image: masks are post-processed straight to
-    # it, so there is no squash to invert.  This asserted a 1008x1008 canvas
-    # with scale (1.0, 1.5), an anisotropy the processor never applies -- every
-    # mask on a non-square image came back stretched.
+    # The canvas is the uploaded image: masks come back at its own size, so a
+    # client has no squash to invert.
     assert accepted.model_canvas.width == UPLOAD_W
     assert accepted.model_canvas.height == UPLOAD_H
     t = accepted.canvas_from_image

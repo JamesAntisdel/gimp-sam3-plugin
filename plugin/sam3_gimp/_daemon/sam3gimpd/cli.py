@@ -49,7 +49,7 @@ INSTALL_HINT = (
     "  Install torch from the PyTorch index, then the daemon from its directory\n"
     "  (plugin/sam3_gimp/_daemon) with its runtime extra, e.g.:\n"
     "      pip install torch==2.13.0 torchvision==0.28.0 \\\n"
-    "          --index-url https://download.pytorch.org/whl/cpu   (or cu130 / rocm7.1)\n"
+    "          --index-url https://download.pytorch.org/whl/cpu   (or cu130 / cu126 / rocm7.1)\n"
     "      pip install './plugin/sam3_gimp/_daemon[runtime]'\n"
     "  The plug-in's Setup dialog does both for you.\n")
 
@@ -137,7 +137,8 @@ def setup_logging(level: str = "info", log_file: Optional[str] = None,
         root.addHandler(stream)
     resolved = None
     try:
-        target = log_file or str(paths.server_log())
+        # No shell expands the "~" in "--log-file=~/x".
+        target = os.path.expanduser(log_file) if log_file else str(paths.server_log())
         paths.ensure_dir(os.path.dirname(target) or ".")
         file_handler = PrivateRotatingFileHandler(target, maxBytes=LOG_MAX_BYTES,
                                                   backupCount=LOG_BACKUP_COUNT,

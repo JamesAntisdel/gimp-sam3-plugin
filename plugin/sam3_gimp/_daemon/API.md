@@ -425,7 +425,7 @@ headers, and close the connection.
 | `model_load_failed` | 500 | checkpoint present but would not load (also used as a *job* error) |
 | `inference_failed` | 500 | job error only: the forward pass raised |
 | `internal_error` | 500 | unhandled exception; `detail.trace_id` correlates with `sam3gimpd.log` |
-| `engine_unavailable` | 503 | torch/transformers missing, or the gated weights are absent, and the daemon is not in `--stub` mode |
+| `engine_unavailable` | 503 | torch/torchvision/transformers missing or mismatched, or the gated weights are absent, and the daemon is not in `--stub` mode |
 | `queue_full` | 503 | job queue at capacity (§15) |
 | `shutting_down` | 503 | `POST /shutdown` has been accepted; the daemon takes no new work. Also the `error` of a job cancelled because the daemon shut down before it started. |
 
@@ -1134,7 +1134,9 @@ and must not resample in pure Python. Instead:
 2. Scale it to `DW × DH` with **GIMP's own scaler** (GEGL, in C, cubic or
    NoHalo). Quality is high and the cost is negligible.
 3. Composite it at `(X0, Y0)` into a full-size `W0 × H0` channel that is `0`
-   everywhere else.
+   everywhere else. Write in the gray format the target stores: `"Y u8"` for a
+   layer mask or a channel of an image that is not 8-bit non-linear, where
+   `"Y' u8"` would be converted and turn 128 into 55.
 4. **Threshold at the user's `T`** — after scaling, never before.
 
 Steps 2–4 are what "GIMP does the upsampling" means in `DESIGN.md`. A canvas
@@ -1429,8 +1431,8 @@ history.
 
 **Logging.** The daemon logs to `<base>/logs/sam3gimpd.log` (`0600`), rotated
 at 5 MB with three old copies kept. Rotation copies the file aside and truncates
-it in place, because the launcher's stdout/stderr redirect (below) writes to
-the same file and must keep landing in the live one.
+it in place, so that whatever else has the file open, such as the launcher for
+its spawn banner, keeps writing to the live one.
 
 **Detached spawn** (mirrors `DESIGN.md` §4):
 
@@ -1448,7 +1450,7 @@ the same file and must keep landing in the live one.
 **Environment** the launcher sets for the child: `HF_HOME=<base>/hf`,
 `HF_HUB_DISABLE_PROGRESS_BARS=1`, `HF_HUB_DISABLE_TELEMETRY=1`,
 `PYTHONUNBUFFERED=1`, and `SAM3_GIMP_HOME=<base>` — see
-`sam3gimpd.paths.daemon_environ()`. Every path in it is absolute, because the
+`launcher.daemon_environ()`. Every path in it is absolute, because the
 child's working directory is `<base>`. `PYTHONHOME` is never passed on, and
 `PYTHONPATH` only to a command a developer chose (`SAM3D_COMMAND`, for one) or
 to the interpreter the launcher itself runs in: some GIMP builds set both for
