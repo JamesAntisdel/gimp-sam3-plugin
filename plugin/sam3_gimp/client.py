@@ -240,6 +240,10 @@ MAX_RESULT_FRAME_BYTES = (
 #: Largest JSON response body.  ``/status`` is the biggest one the daemon
 #: sends and is a few kilobytes.
 MAX_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
+#: Slowest average rate, in bytes per second, at which a result frame may
+#: arrive.  Just under what the daemon itself insists on (1 MiB in 15 s,
+#: ``API.md`` §1), so a frame it is still sending is never given up on.
+MIN_RESULT_RATE = 64 * 1024
 
 
 class JobState:
@@ -1590,16 +1594,24 @@ def _settimeout_until(sock: Any, deadline: float) -> None:
 
 
 class _Connection(http.client.HTTPConnection):
-    """An ``HTTPConnection`` that remembers the socket it connected.
+    """An ``HTTPConnection`` that remembers the socket it connected, and
+    whether the daemon has proved its identity on it.
 
     ``http.client`` hands the socket to the response (and forgets it) when
     the server says ``Connection: close``; :meth:`Sam3Client.close` still has
     to be able to shut it down under a reader blocked on it.
+
+    ``auto_open`` is off: a request that finds the socket gone must fail, not
+    go out on a new one whose peer has proved nothing.
     """
 
+    auto_open = 0
     last_sock: Any = None
+    #: The peer of the current socket answered ``/hello`` with a valid proof.
+    proven = False
 
     def connect(self) -> None:
+        self.proven = False
         try:
             http.client.HTTPConnection.connect(self)
         except socket.timeout as exc:
@@ -1640,6 +1652,11 @@ class Sam3Client:
     to threads: the dialog runs every call on a fresh thread, and a
     per-thread connection outlived its thread -- one open socket here and one
     parked handler thread in the daemon per call, for minutes.
+
+    A new connection carries ``GET /hello`` first, and nothing else until the
+    answer has proved who is on the other end: the daemon may have died since
+    the last request and another process may have taken its port.  Reused
+    connections skip that round trip.
     """
 
     #: Idle keep-alive connections kept for reuse; any beyond this are closed
@@ -1674,8 +1691,8 @@ class Sam3Client:
         self.daemon_version = version
 
         self._conn_lock = threading.Lock()
-        self._idle: List[http.client.HTTPConnection] = []
-        self._busy: List[http.client.HTTPConnection] = []
+        self._idle: List[_Connection] = []
+        self._busy: List[_Connection] = []
         self._closed = False
 
         self._dispatcher = dispatcher
@@ -1743,7 +1760,7 @@ class Sam3Client:
         return "http://" + self._authority
 
     # -- connection management -------------------------------------------- #
-    def _checkout(self, timeout: float, fresh: bool = False) -> Tuple[http.client.HTTPConnection, bool]:
+    def _checkout(self, timeout: float, fresh: bool = False) -> Tuple[_Connection, bool]:
         """An idle keep-alive connection, or a new one.  ``(conn, reused)``.
 
         ``fresh`` skips the idle pool and drops it: used for the retry after a
@@ -1754,7 +1771,7 @@ class Sam3Client:
         checked under the same lock that ``close`` takes, so a request either
         started before ``close`` (and is shut down by it) or never starts.
         """
-        stale: List[http.client.HTTPConnection] = []
+        stale: List[_Connection] = []
         with self._conn_lock:
             if self._closed:
                 raise DaemonUnavailable("client closed")
@@ -1778,7 +1795,7 @@ class Sam3Client:
                 pass
         return conn, sock is not None
 
-    def _checkin(self, conn: http.client.HTTPConnection, reusable: bool) -> None:
+    def _checkin(self, conn: _Connection, reusable: bool) -> None:
         """Return a connection after its response was read in full, or close it."""
         with self._conn_lock:
             try:
@@ -1855,38 +1872,45 @@ class Sam3Client:
         headers: Optional[Dict[str, str]] = None,
         timeout: Optional[float] = None,
         max_bytes: int = MAX_JSON_RESPONSE_BYTES,
+        large: bool = False,
     ) -> Tuple[int, Dict[str, str], bytes]:
-        """One HTTP exchange, with a single retry on a dead keep-alive socket.
-
-        The body is read only when its declared ``Content-Length`` is at most
-        ``max_bytes``; a chunked or unsized body is refused outright (§1: every
-        response carries ``Content-Length``).  Whatever is on the other end of
-        the socket, it cannot make this process buffer more than that.
+        """One HTTP exchange with a daemon that has proved its identity.
 
         ``timeout`` bounds the whole exchange, not each ``recv``: the answer
         is read against one monotonic deadline, so a peer that sends a byte
         just inside every socket timeout cannot stretch it (API.md §3.3 step 3).
+        A ``large`` body may take longer: see :meth:`_read_body`.
         """
         t = float(self.read_timeout if timeout is None else timeout)
         hdrs = self._headers(headers)
-        hdrs["Content-Length"] = str(len(body) if body is not None else 0)
 
+        def work(conn: _Connection, deadline: float) -> Tuple[int, Dict[str, str], bytes]:
+            # /shutdown is how a daemon too old to prove anything is retired,
+            # and it carries nothing that /hello does not.
+            if not conn.proven and path != "/shutdown":
+                self._prove(conn, deadline)
+                if conn.sock is None:
+                    raise http.client.NotConnected("it was closed after /hello")
+            return self._exchange(conn, method, path, body, hdrs, deadline, max_bytes,
+                                  stall=t if large else None)
+
+        return self._on_connection("%s %s" % (method, path), t, work)
+
+    def _on_connection(self, what: str, t: float,
+                       work: Callable[[_Connection, float], Any]) -> Any:
+        """``work(conn, deadline)`` on a pooled or new connection, with a single
+        retry on a dead keep-alive socket and transport errors made typed."""
         last_exc: Optional[BaseException] = None
         for attempt in (0, 1):
             deadline = time.monotonic() + t
             conn, reused = self._checkout(t, fresh=attempt > 0)
             keep = False
-            resp = None
             try:
-                conn.request(method, path, body=body, headers=hdrs)
-                sock = getattr(conn, "last_sock", None) or getattr(conn, "sock", None)
-                _settimeout_until(sock, deadline)
-                resp = conn.getresponse()
-                data = self._read_body(resp, max_bytes, method, path, sock, deadline)
-                status = resp.status
-                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-                keep = not resp.will_close
-                return status, resp_headers, data
+                if not reused:
+                    conn.connect()
+                result = work(conn, deadline)
+                keep = True
+                return result
             except (http.client.HTTPException, OSError) as exc:
                 if self.closed:
                     # close() shut this socket down under us; that is the
@@ -1897,7 +1921,7 @@ class Sam3Client:
                         "nothing accepted a connection at %s within %.1fs" % (self.base_url, t)
                     ) from exc
                 if isinstance(exc, socket.timeout):
-                    raise RequestTimeout("%s %s timed out after %.1fs" % (method, path, t)) from exc
+                    raise RequestTimeout("%s timed out after %.1fs" % (what, t)) from exc
                 if isinstance(exc, ConnectionRefusedError):
                     raise DaemonUnavailable(
                         "connection refused at %s -- the daemon is not listening" % self.base_url
@@ -1911,19 +1935,64 @@ class Sam3Client:
                 if isinstance(exc, socket.gaierror):
                     raise DaemonUnavailable("cannot resolve %s" % self.host) from exc
                 raise DaemonDied(
-                    "connection to %s failed during %s %s: %s" % (self.base_url, method, path, exc)
+                    "connection to %s failed during %s: %s" % (self.base_url, what, exc)
                 ) from exc
             finally:
-                if resp is not None and not keep:
-                    # With "Connection: close" the response owns the socket;
-                    # closing the connection alone would leave it open.
-                    resp.close()
                 self._checkin(conn, keep)
         raise DaemonDied("request failed: %s" % (last_exc,))  # pragma: no cover - unreachable
 
+    def _exchange(self, conn: _Connection, method: str, path: str, body: Optional[bytes],
+                  headers: Dict[str, str], deadline: float, max_bytes: int,
+                  stall: Optional[float] = None) -> Tuple[int, Dict[str, str], bytes]:
+        """Send one request on ``conn`` and read its answer in full.
+
+        The body is read only when its declared ``Content-Length`` is at most
+        ``max_bytes``; a chunked or unsized body is refused outright (§1: every
+        response carries ``Content-Length``).  Whatever is on the other end of
+        the socket, it cannot make this process buffer more than that.
+        """
+        headers = dict(headers)
+        headers["Content-Length"] = str(len(body) if body is not None else 0)
+        _settimeout_until(conn.sock, deadline)
+        conn.request(method, path, body=body, headers=headers)
+        sock = conn.last_sock
+        _settimeout_until(sock, deadline)
+        resp = conn.getresponse()
+        done = False
+        try:
+            data = self._read_body(resp, max_bytes, method, path, sock, deadline, stall)
+            done = not resp.will_close
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, data
+        finally:
+            if not done:
+                # With "Connection: close" the response owns the socket;
+                # closing the connection alone would leave it open.
+                resp.close()
+
+    def _prove(self, conn: _Connection, deadline: float) -> Hello:
+        """``GET /hello`` on ``conn``; the hello, once its proof has verified.
+
+        Raises :class:`DaemonIdentityError` for an answer without a valid
+        proof (see :meth:`hello`) and the usual errors for a refusal.
+        """
+        nonce = secrets.token_urlsafe(24)
+        status, _hdrs, data = self._exchange(
+            conn, "GET", "/hello", None, self._headers({NONCE_HEADER: nonce}), deadline,
+            MAX_JSON_RESPONSE_BYTES)
+        hello = self._check_hello(self._json_object(status, data, "GET /hello"), nonce)
+        conn.proven = True
+        return hello
+
     @staticmethod
     def _read_body(resp: http.client.HTTPResponse, max_bytes: int, method: str, path: str,
-                   sock: Any = None, deadline: Optional[float] = None) -> bytes:
+                   sock: Any, deadline: float, stall: Optional[float] = None) -> bytes:
+        """The response body, by ``deadline``.
+
+        With ``stall`` the deadline moves as bytes arrive instead: the body may
+        take that many seconds plus its size at :data:`MIN_RESULT_RATE`, and no
+        single wait lasts longer than ``stall``.  A slow link gets the time it
+        needs; a peer that only trickles does not.
+        """
         problem = ""
         length = resp.length
         if getattr(resp, "chunked", False):
@@ -1936,13 +2005,14 @@ class Sam3Client:
             raise ProtocolError("%s %s: %s" % (method, path, problem))
         if not length:
             return b""
-        if deadline is None:
-            return resp.read(length)
         # One recv at a time, each given only what is left of the deadline.
         # A body cut short ends the loop with what arrived, as read(length) does.
         chunks: List[bytes] = []
         left = length
+        began = time.monotonic()
         while left > 0:
+            if stall is not None:
+                deadline = stall + min(time.monotonic(), began + (length - left) / MIN_RESULT_RATE)
             _settimeout_until(sock, deadline)
             chunk = resp.read1(min(left, 1 << 16))
             if not chunk:
@@ -2007,10 +2077,13 @@ class Sam3Client:
                 raise ValueError("JSON body of %d bytes exceeds the 256 KiB limit" % len(body))
             headers["Content-Type"] = JSON_CONTENT_TYPE
         status, _hdrs, data = self._request(method, path, body, headers or None, timeout)
-        self._raise_for_status(status, data, "%s %s" % (method, path))
-        parsed = self._decode_json(data, "%s %s" % (method, path))
+        return self._json_object(status, data, "%s %s" % (method, path))
+
+    def _json_object(self, status: int, data: bytes, what: str) -> Dict[str, Any]:
+        self._raise_for_status(status, data, what)
+        parsed = self._decode_json(data, what)
         if not isinstance(parsed, dict):
-            raise ProtocolError("%s %s: expected a JSON object" % (method, path))
+            raise ProtocolError("%s: expected a JSON object" % what)
         return parsed
 
     # -- request ids and supersession (API.md section 10) ------------------- #
@@ -2104,11 +2177,19 @@ class Sam3Client:
         With ``check=True`` (the default) an incompatible API major raises
         :class:`VersionMismatch` -- step 4 of the find-or-spawn handshake.
         """
-        nonce = secrets.token_urlsafe(24)
-        payload = self._json_request(
-            "GET", "/hello", timeout=self.connect_timeout if timeout is None else timeout,
-            headers={NONCE_HEADER: nonce},
-        )
+        hello = self._on_connection(
+            "GET /hello", float(self.connect_timeout if timeout is None else timeout), self._prove)
+        if check and not versions_compatible(self.api_version, hello.api_version):
+            raise VersionMismatch(
+                "daemon speaks API %s, this plug-in speaks %s"
+                % (hello.api_version or "?", self.api_version),
+                client_api=self.api_version,
+                server_api=hello.api_version,
+            )
+        return hello
+
+    def _check_hello(self, payload: Dict[str, Any], nonce: str) -> Hello:
+        """``payload`` as a :class:`Hello`, if it carries the proof for ``nonce``."""
         if self.proof_key:
             key, expected = IDENTITY_PROOF_KEY, identity_proof(self.proof_key, nonce)
         else:
@@ -2132,13 +2213,6 @@ class Sam3Client:
                 "is the sam3gimpd that wrote runtime.json (or it is older than API %s)"
                 % (self.base_url, problem, API_VERSION),
                 hello=hello, reason=reason,
-            )
-        if check and not versions_compatible(self.api_version, hello.api_version):
-            raise VersionMismatch(
-                "daemon speaks API %s, this plug-in speaks %s"
-                % (hello.api_version or "?", self.api_version),
-                client_api=self.api_version,
-                server_api=hello.api_version,
             )
         return hello
 
@@ -2300,9 +2374,14 @@ class Sam3Client:
         no client object at all; this is how it gets the bytes.  Everything
         except the decode is shared with :meth:`job_result`, including the
         ``X-Sam3-Header-Length`` cross-check.
+
+        ``timeout`` covers the answer up to its headers, then each wait for
+        more of the frame: a large frame on a slow link may take longer in
+        all, as long as it keeps up :data:`MIN_RESULT_RATE`.
         """
         status, headers, data = self._request(
-            "GET", "/jobs/%s" % _quote(job_id), timeout=timeout, max_bytes=MAX_RESULT_FRAME_BYTES
+            "GET", "/jobs/%s" % _quote(job_id), timeout=timeout,
+            max_bytes=MAX_RESULT_FRAME_BYTES, large=True
         )
         self._raise_for_status(status, data, "GET /jobs/%s" % job_id)
         ctype = headers.get("content-type", "")

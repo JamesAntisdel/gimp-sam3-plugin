@@ -405,6 +405,77 @@ def test_a_planted_proc_file_cannot_make_a_live_windows_process_look_dead(monkey
 
 
 # =========================================================================== #
+# the system clock was set forward while a daemon ran
+# =========================================================================== #
+def _predate(path):
+    """After a forward step a process looks newer than the files it wrote."""
+    past = time.time() - 600
+    os.utime(str(path), (past, past))
+
+
+def test_a_forward_clock_step_keeps_a_healthy_daemon(sam3_home):
+    d = T.FakeDaemon()
+    try:
+        with _pseudo_daemon() as proc:
+            _write_runtime(d.runtime_info(pid=proc.pid))
+            _predate(L.runtime_file())
+            result = L.find_or_spawn(spawn=False)
+            result.close()
+            assert result.pid == proc.pid
+            assert os.path.exists(L.runtime_file())
+    finally:
+        d.close()
+
+
+@pytest.mark.parametrize("trouble", ["silent", "error"])
+def test_a_forward_clock_step_keeps_a_busy_daemon(sam3_home, trouble):
+    d = T.FakeDaemon()
+    if trouble == "silent":
+        d.hello_gate.clear()
+    else:
+        d.shutting_down = True
+    try:
+        with _pseudo_daemon() as proc:
+            _write_runtime(d.runtime_info(pid=proc.pid))
+            _predate(L.runtime_file())
+            with pytest.raises(C.DaemonUnavailable) as exc:
+                L.find_or_spawn(spawn=False, read_timeout=0.5)
+            assert "did not answer" in str(exc.value)
+            assert os.path.exists(L.runtime_file())
+    finally:
+        d.close()
+
+
+def test_a_forward_clock_step_does_not_keep_a_daemon_from_being_stopped(sam3_home):
+    d = T.FakeDaemon()
+    try:
+        with _pseudo_daemon() as proc:
+            info = d.runtime_info(pid=proc.pid)
+            _write_runtime(info)
+            _predate(L.runtime_file())
+            assert L.shutdown_daemon(info, grace_ms=0) is True
+            assert d.shutting_down is True
+    finally:
+        d.close()
+
+
+def test_a_forward_clock_step_does_not_free_the_lock(sam3_home, monkeypatch):
+    """The holder is waited for until the deadline: it still counts as a
+    daemon, and is not one that could be ended early."""
+    monkeypatch.setattr(L, "LOCK_SETTLE_S", 0.1)
+    monkeypatch.setattr(L, "ZOMBIE_GRACE_S", 0.1)
+    L.ensure_layout()
+    with _pseudo_daemon() as proc:
+        Path(L.lock_file()).write_text("%d\n" % proc.pid)
+        _predate(L.lock_file())
+        start = time.time()
+        state, holder = L._await_lock_holder(L.runtime_file(), start, start + 0.8, 0.02,
+                                             lambda k, m: None, None)
+        assert (state, holder) == ("stuck", proc.pid)
+        assert time.time() - start >= 0.8
+
+
+# =========================================================================== #
 # request ids are claimed by the caller, and stale prompts stay home
 # =========================================================================== #
 @pytest.fixture
@@ -792,10 +863,59 @@ def test_a_launcher_probe_of_a_dripping_peer_keeps_its_budget(sam3_home):
     assert elapsed < 3.0, "the /hello probe took %.1f s" % elapsed
 
 
+@contextlib.contextmanager
+def _frame_server(length, pieces):
+    """A daemon that proves itself, then answers with a ``length``-byte frame:
+    each of ``pieces`` is ``(bytes, pause after it)``."""
+    def behave(conn):
+        try:
+            head = _read_head(conn).decode("latin-1")
+            headers = {k.lower(): v.strip() for k, _, v in
+                       (line.partition(":") for line in head.split("\r\n")[1:])}
+            conn.sendall(T.proven_hello(headers).replace(b"Connection: close", b"X-Pad: 1"))
+            _read_head(conn)
+            conn.sendall(("HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n"
+                          % (C.RESULT_CONTENT_TYPE, length)).encode("latin-1"))
+            for data, pause in pieces:
+                conn.sendall(data)
+                time.sleep(pause)
+        except OSError:
+            pass
+
+    with _raw_listener(behave) as (port, _accepted):
+        c = C.Sam3Client("127.0.0.1", port, "t" * 43)
+        try:
+            yield c
+        finally:
+            c.close()
+
+
+def test_a_large_frame_on_a_slow_link_outlasts_the_timeout():
+    """The timeout is for the headers and for each wait; a frame whose bytes
+    keep arriving is read to its end."""
+    piece = b"\x00" * (32 * 1024)
+    with _frame_server(8 * len(piece), [(piece, 0.15)] * 8) as c:
+        start = time.monotonic()
+        assert len(c.job_result_frame("j-1", timeout=0.6)) == 8 * len(piece)
+        assert time.monotonic() - start > 0.6, "too fast to show anything"
+
+
+@pytest.mark.parametrize("pieces", [
+    [(b"\x00", 0.1)] * 100,                                # never fast enough
+    [(b"\x00" * (1 << 20), 0.0), (b"", 10.0)],             # fast, then silent
+], ids=["trickles", "stalls"])
+def test_a_frame_that_stops_making_progress_is_given_up(pieces):
+    with _frame_server(C.MAX_RESULT_FRAME_BYTES, pieces) as c:
+        start = time.monotonic()
+        with pytest.raises(C.RequestTimeout):
+            c.job_result_frame("j-1", timeout=0.6)
+        assert time.monotonic() - start < 4.0
+
+
 def test_a_peer_that_ignores_wait_is_not_polled_in_a_tight_loop():
     status = json.dumps({"job_id": "j1", "state": "running", "engine": "pcs",
                          "progress": 0.5, "stage": "prompting"}).encode("utf-8")
-    srv = T.RawServer(lambda m, p, h: T.http_response(status))
+    srv = T.RawServer(lambda m, p, h: T.http_response(status), proven=True)
     try:
         c = C.Sam3Client("127.0.0.1", srv.port, "t" * 43)
         start = time.monotonic()

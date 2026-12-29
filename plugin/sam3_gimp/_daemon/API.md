@@ -281,6 +281,8 @@ Writing rules (daemon side):
       that does not is never contacted.
     If the pid is verifiably not a sam3gimpd daemon of this user    -> delete file, goto SPAWN,
       (a pid the OS reused for something else)                         without connecting.
+      Judged by owner and command line, not by creation time: on Linux that
+      moves when the system clock is set, and step 3 identifies the daemon.
 
     runtime.json has no proof_key (written by a build older than   -> the daemon is outdated:
       API 1.2), and the pid is a sam3gimpd of ours                     POST /shutdown (best effort),
@@ -313,7 +315,12 @@ Writing rules (daemon side):
                                                                       it too skips the X-Sam3-Api
                                                                       check), delete file, goto SPAWN.
 
-5.  ACCEPTED. Cache (port, token) for the life of the plug-in process.
+5.  ACCEPTED. Cache (port, token, proof_key) for the life of the plug-in process.
+    The daemon can die at any time and another process take its port, so every
+    new connection starts with step 3's GET /hello, and carries nothing else
+    until the proof has verified. A reused keep-alive connection skips that.
+    The one exception is POST /shutdown, which must also reach a daemon too
+    old to prove anything and carries nothing that /hello does not.
 
 SPAWN:
 6.  Take the spawn lock (see 3.4). Record t0 = time().

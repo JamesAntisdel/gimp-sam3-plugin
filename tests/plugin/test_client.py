@@ -688,16 +688,26 @@ class RawServer:
     identity proof, a body far larger than its purpose, a chunked or unsized
     response.  Every request is recorded as ``(method, path, headers)``.  The
     connection is closed after each response.
+
+    With ``proven`` it holds the keys :meth:`runtime_info` gives out and
+    answers ``/hello`` by itself, on a connection it then keeps open for one
+    more request; ``respond`` and ``requests`` see only what follows.
     """
 
-    def __init__(self, respond, host: str = "127.0.0.1") -> None:
+    def __init__(self, respond, host: str = "127.0.0.1", port: int = 0,
+                 proven: bool = False) -> None:
         import socketserver
 
         self.requests = []
+        self.hellos = 0
         server = self
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(self):
+                while self.handle_one():
+                    pass
+
+            def handle_one(self):
                 line = self.rfile.readline(65537).decode("latin-1").strip()
                 if not line:
                     return
@@ -712,17 +722,23 @@ class RawServer:
                 n = int(headers.get("content-length") or 0)
                 if n:
                     self.rfile.read(n)
+                if proven and path == "/hello":
+                    server.hellos += 1
+                    self.wfile.write(proven_hello(headers).replace(b"Connection: close",
+                                                                   b"Connection: keep-alive"))
+                    return True
                 server.requests.append((method, path, headers))
                 try:
                     self.wfile.write(respond(method, path, headers))
                 except OSError:
                     pass
+                return False
 
         class Server(socketserver.ThreadingTCPServer):
             allow_reuse_address = True
             daemon_threads = True
 
-        self.httpd = Server((host, 0), Handler)
+        self.httpd = Server((host, port), Handler)
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
@@ -742,6 +758,22 @@ def http_response(body: bytes, status: str = "200 OK", headers=None) -> bytes:
     head = ["HTTP/1.1 " + status, "Content-Type: application/json", "Connection: close"]
     head += list(headers if headers is not None else ["Content-Length: %d" % len(body)])
     return ("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + body
+
+
+def proven_hello(headers, proof_key: str = "p" * 43) -> bytes:
+    """The ``/hello`` response of a daemon that holds the token it was sent
+    and ``proof_key``."""
+    token = headers.get("authorization", "").partition(" ")[2]
+    nonce = headers.get("x-sam3-nonce", "").encode("ascii")
+
+    def proof(key, prefix):
+        return hmac.new(key.encode("utf-8"), prefix + nonce, hashlib.sha256).hexdigest()
+
+    payload = {"api_version": C.API_VERSION, "sam3d_version": "0.1.1", "engine_mode": "stub",
+               "device": "stub", "capabilities": ["pcs", "pvs"], "pid": 1,
+               "nonce_proof": proof(token, b"sam3gimpd-hello:"),
+               "identity_proof": proof(proof_key, b"sam3gimpd-identity:")}
+    return http_response(json.dumps(payload).encode("utf-8"))
 
 
 def unproven_hello(method, path, headers, proof=None):
@@ -1607,6 +1639,37 @@ def test_keep_alive_connection_is_reused(cl, daemon):
     assert daemon.accepted_connections == 1, "the keep-alive connection must be reused"
 
 
+def test_a_new_connection_proves_the_daemon_once(cl, daemon, rgb_image):
+    """/hello goes first on a new connection; a reused one skips it."""
+    width, height, pixels = rgb_image
+    cl.upload_image(pixels, width, height)
+    cl.status()
+    assert daemon.request_log == [("GET", "/hello"), ("POST", "/images"), ("GET", "/status")]
+    assert daemon.accepted_connections == 1
+
+
+def test_every_concurrent_connection_is_proved(cl, uploaded, daemon):
+    """A prompt posted during a long-poll opens a second connection: that one
+    is proved as well."""
+    daemon.gate.clear()
+    try:
+        job = cl.prompt_text(uploaded.image_id, "cat")
+        waiter = threading.Thread(target=lambda: cl.job_status(job.job_id, wait=5.0))
+        waiter.start()
+        deadline = time.monotonic() + 5.0
+        while ("GET", "/jobs/" + job.job_id) not in daemon.request_log:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        before = len(daemon.request_log)
+        cl.prompt_text(uploaded.image_id, "dog")
+        assert daemon.request_log[before] == ("GET", "/hello")
+        assert daemon.accepted_connections == 2
+        waiter.join(10.0)
+        assert not waiter.is_alive()
+    finally:
+        daemon.gate.set()
+
+
 def test_short_lived_threads_leave_no_connections_behind(cl, daemon):
     """The dialog runs every daemon call on a new thread.
 
@@ -1846,6 +1909,88 @@ def test_a_replayed_proof_does_not_verify():
         srv.close()
 
 
+def _take_over_port(daemon, respond):
+    """``daemon`` dies and another process listens on its port."""
+    daemon.close()
+    return RawServer(respond, port=daemon.port)
+
+
+@pytest.mark.parametrize("proof", [None, "ab" * 32])
+def test_a_process_that_took_the_port_is_sent_no_image(rgb_image, proof):
+    """The daemon can die between any two requests, and its port is then free
+    for anyone.  The retry on a new connection asks for the proof first."""
+    d = FakeDaemon()
+    c = d.client()
+    srv = None
+    try:
+        c.hello()
+        srv = _take_over_port(d, lambda m, p, h: unproven_hello(m, p, h, proof=proof))
+        width, height, pixels = rgb_image
+        with pytest.raises(C.DaemonIdentityError):
+            c.upload_image(pixels, width, height)
+        with pytest.raises(C.DaemonIdentityError):
+            c.prompt_text("img", "a private phrase")
+        assert {(r[0], r[1]) for r in srv.requests} == {("GET", "/hello")}
+        assert c.open_connections() == 0, "a connection without a proof was kept"
+    finally:
+        c.close()
+        d.close()
+        if srv is not None:
+            srv.close()
+
+
+def test_a_dead_keep_alive_socket_is_replaced_by_a_proven_one(cl, daemon, rgb_image):
+    """The daemon drops idle connections: the request goes out once more, on a
+    new connection that is proved like any other."""
+    width, height, pixels = rgb_image
+    cl.hello()
+    for sock in list(daemon.connections):
+        sock.shutdown(socket.SHUT_RDWR)
+    assert cl.upload_image(pixels, width, height).image_id
+    assert daemon.request_log == [("GET", "/hello"), ("GET", "/hello"), ("POST", "/images")]
+
+
+def test_a_remote_daemon_is_proved_on_every_connection_too(daemon, rgb_image):
+    """Known by address and token only, so by its nonce proof."""
+    width, height, pixels = rgb_image
+    c = C.Sam3Client("127.0.0.1", daemon.port, daemon.token)
+    try:
+        assert c.proof_key is None
+        c.upload_image(pixels, width, height)
+        assert daemon.request_log == [("GET", "/hello"), ("POST", "/images")]
+    finally:
+        c.close()
+
+
+def test_nothing_follows_a_hello_that_closes_the_connection():
+    """The next connection would have to be proved again, for ever."""
+    srv = RawServer(lambda m, p, h: proven_hello(h))
+    c = C.Sam3Client.from_runtime_info(srv.runtime_info(pid=1))
+    try:
+        assert c.hello().api_version == C.API_VERSION
+        with pytest.raises(C.DaemonDied) as exc:
+            c.status()
+        assert "closed after /hello" in str(exc.value)
+        assert [r[1] for r in srv.requests] == ["/hello", "/hello"]
+    finally:
+        c.close()
+        srv.close()
+
+
+def test_a_daemon_that_predates_the_proof_can_still_be_shut_down():
+    """It is never sent anything else, but /shutdown is how it is replaced."""
+    d = FakeDaemon(prove_identity=False, api_version="1.0")
+    c = d.client()
+    try:
+        with pytest.raises(C.DaemonIdentityError):
+            c.status()
+        assert c.shutdown_daemon(grace_ms=0)["ok"] is True
+        assert d.request_log == [("GET", "/hello"), ("POST", "/shutdown")]
+    finally:
+        c.close()
+        d.close()
+
+
 # =========================================================================== #
 # nothing the other end sends can make the plug-in buffer without limit
 # =========================================================================== #
@@ -1860,7 +2005,7 @@ def _respond_with(headers, body=b"{}"):
 ])
 def test_oversized_chunked_or_unsized_responses_are_refused(headers, message):
     body = b"2\r\n{}\r\n0\r\n\r\n" if "chunked" in message else b"{}"
-    srv = RawServer(_respond_with(headers, body))
+    srv = RawServer(_respond_with(headers, body), proven=True)
     try:
         c = C.Sam3Client.from_runtime_info(srv.runtime_info(pid=1), read_timeout=5.0)
         start = time.monotonic()
@@ -1875,7 +2020,7 @@ def test_oversized_chunked_or_unsized_responses_are_refused(headers, message):
 
 def test_a_result_frame_larger_than_any_legal_frame_is_refused():
     headers = ["Content-Length: %d" % (C.MAX_RESULT_FRAME_BYTES + 1)]
-    srv = RawServer(lambda m, p, h: http_response(b"", headers=headers))
+    srv = RawServer(lambda m, p, h: http_response(b"", headers=headers), proven=True)
     try:
         c = C.Sam3Client.from_runtime_info(srv.runtime_info(pid=1))
         with pytest.raises(C.ProtocolError):
@@ -1891,7 +2036,7 @@ def test_a_result_frame_larger_than_any_legal_frame_is_refused():
 def test_json_responses_have_their_own_smaller_ceiling():
     assert C.MAX_JSON_RESPONSE_BYTES < C.MAX_RESULT_FRAME_BYTES
     headers = ["Content-Length: %d" % (C.MAX_JSON_RESPONSE_BYTES + 1)]
-    srv = RawServer(lambda m, p, h: http_response(b"", headers=headers))
+    srv = RawServer(lambda m, p, h: http_response(b"", headers=headers), proven=True)
     try:
         c = C.Sam3Client.from_runtime_info(srv.runtime_info(pid=1))
         with pytest.raises(C.ProtocolError):
@@ -2130,7 +2275,7 @@ def test_an_echoed_token_is_not_repeated_in_errors():
                                      "detail": {}}}).encode("utf-8")
         return http_response(body, "400 Bad Request")
 
-    srv = RawServer(echo)
+    srv = RawServer(echo, proven=True)
     try:
         c = C.Sam3Client.from_runtime_info(srv.runtime_info(pid=1, token=token))
         with pytest.raises(C.ApiError) as exc:

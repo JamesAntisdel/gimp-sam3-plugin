@@ -1369,6 +1369,12 @@ def _daemon_process(pid: Optional[int], not_after: Optional[float]) -> Optional[
     created after the file was written (so the pid in that file was reused);
     ``None`` when the platform cannot tell.  Only ``True`` ever leads to a
     process being signalled.
+
+    ``not_after=None`` leaves the creation time out.  Setting the system clock
+    forward (NTP after a resume, say) moves the creation times Linux reports
+    but no mtime, so a healthy daemon then looks newer than its own files.
+    That may keep a process from being signalled; it is no reason to discard
+    a daemon that ``/hello`` can still identify.
     """
     pid = _plausible_pid(pid)
     if pid is None or not pid_alive(pid):
@@ -1827,21 +1833,16 @@ def spawn_daemon(
     return proc.pid
 
 
-def shutdown_daemon(info: Dict[str, Any], grace_ms: int = 0,
-                    runtime_path: Optional[str] = None) -> bool:
+def shutdown_daemon(info: Dict[str, Any], grace_ms: int = 0) -> bool:
     """Best-effort ``POST /shutdown`` against a daemon we intend to replace.
 
-    For a local daemon -- ``info`` read from ``runtime_path``, by default
-    :func:`runtime_file` -- the same gate as the handshake comes first: when
-    its pid is verifiably not a sam3gimpd of this user that existed when the
-    file was written, its port belongs to something else and is not contacted
-    (the request would carry the token).  A remote daemon's pid is another
-    machine's and is not looked up.
+    For a local daemon the same gate as the handshake comes first: when its
+    pid is verifiably not a sam3gimpd of this user, its port belongs to
+    something else and is not contacted (the request would carry the token).
+    A remote daemon's pid is another machine's and is not looked up.
     """
-    if not info.get("remote"):
-        written = _mtime(runtime_path or runtime_file())
-        if _daemon_process(info.get("pid"), not_after=written) is False:
-            return False
+    if not info.get("remote") and _daemon_process(info.get("pid"), not_after=None) is False:
+        return False
     client_mod = _client_module()
     try:
         c = client_mod.Sam3Client.from_runtime_info(
@@ -1940,9 +1941,9 @@ def _probe_runtime(
     if pid_owned(pid) is False:
         note("stale", "pid %s belongs to another user; it is not our daemon" % pid)
         return _STALE, None
-    if _daemon_process(pid, not_after=_mtime(rt_path)) is False:
-        note("stale", "pid %s is not the sam3gimpd that wrote runtime.json; its port "
-                      "%s is not contacted" % (pid, info.get("port")))
+    if _daemon_process(pid, not_after=None) is False:
+        note("stale", "pid %s is not a sam3gimpd daemon; its port %s is not contacted"
+             % (pid, info.get("port")))
         return _STALE, None
     proof_key = info.get("proof_key")
     if not isinstance(proof_key, str) or not proof_key:
@@ -1976,7 +1977,7 @@ def _probe_runtime(
         # the pid is alive and ours, and a stalled accept loop drops
         # connections just as a missing listener does.  _daemon_process decides.
         c.close()
-        if _daemon_process(pid, not_after=_mtime(rt_path)) is False:
+        if _daemon_process(pid, not_after=None) is False:
             note("stale", "GET /hello failed (%s) and pid %s is not a sam3gimpd daemon" % (exc, pid))
             return _STALE, None
         note("wait", "daemon pid %s did not answer /hello yet (%s)" % (pid, exc))
@@ -1988,7 +1989,7 @@ def _probe_runtime(
         # not a reason to delete the only way of reaching it.
         c.close()
         if (isinstance(exc, client_mod.AuthError)
-                or _daemon_process(pid, not_after=_mtime(rt_path)) is False):
+                or _daemon_process(pid, not_after=None) is False):
             note("stale", "GET /hello failed: %s" % exc)
             return _STALE, None
         note("wait", "daemon pid %s answered /hello with an error (%s)" % (pid, exc))
@@ -2014,7 +2015,7 @@ def _retire_daemon(info: Dict[str, Any], rt_path: str, note: Callable[[str, str]
     pid = int(info.get("pid") or 0)
     written = _mtime(rt_path)
     note("stale", "asking pid %d to exit" % pid)
-    shutdown_daemon(info, grace_ms=0, runtime_path=rt_path)
+    shutdown_daemon(info, grace_ms=0)
     deadline = time.time() + RETIRE_WAIT_S
     while time.time() < deadline and pid_alive(pid):
         time.sleep(0.1)
@@ -2213,7 +2214,7 @@ def find_or_spawn(
                     raise IncompatibleDaemon(_OUTDATED_ADVICE)
             elif verdict == _INCOMPATIBLE:
                 # Step 4: incompatible major -> ask it to go away, then respawn.
-                shutdown_daemon(info, grace_ms=0, runtime_path=rt_path)
+                shutdown_daemon(info, grace_ms=0)
                 delete_runtime_file(rt_path, expect=info)
                 if not spawn:
                     raise IncompatibleDaemon(
@@ -2381,12 +2382,14 @@ def _await_lock_holder(
         a daemon, and a new spawn is the way to find out.
     ``"stuck"``
         the holder is still there at the deadline -- or, when it is a verified
-        daemon of ours that has held the lock past :data:`COLD_START_BUDGET`,
-        after :data:`ZOMBIE_GRACE_S`.  Whether it is then ended is
-        :func:`terminate_zombie_daemon`'s decision, not this function's.
+        daemon of ours, created before the lockfile was written, that has held
+        the lock past :data:`COLD_START_BUDGET`, after :data:`ZOMBIE_GRACE_S`.
+        Whether it is then ended is :func:`terminate_zombie_daemon`'s decision,
+        not this function's.
     """
     client_mod = _client_module()
-    verdicts: Dict[int, Optional[bool]] = {}
+    ours: Dict[int, Optional[bool]] = {}
+    took_lock: Dict[int, Optional[bool]] = {}
     unclaimed_since: Optional[float] = None
     stuck_since: Optional[float] = None
     announced: Optional[int] = None
@@ -2398,9 +2401,10 @@ def _await_lock_holder(
             return "published", holder
         claimed = False
         if holder is not None and holder != child_pid and pid_alive(holder):
-            if holder not in verdicts:
-                verdicts[holder] = _daemon_process(holder, not_after=_mtime(lock_file()))
-            claimed = verdicts[holder] is not False
+            if holder not in ours:
+                ours[holder] = _daemon_process(holder, not_after=None)
+                took_lock[holder] = _daemon_process(holder, not_after=_mtime(lock_file()))
+            claimed = ours[holder] is not False
         if not claimed:
             stuck_since = None
             if unclaimed_since is None:
@@ -2414,7 +2418,7 @@ def _await_lock_holder(
                              "publish %s" % (holder, rt_path))
                 announced = holder
             age = _lock_age()
-            if verdicts.get(holder) is True and age is not None and age >= COLD_START_BUDGET:
+            if took_lock.get(holder) is True and age is not None and age >= COLD_START_BUDGET:
                 if stuck_since is None:
                     stuck_since = now
                 elif now - stuck_since >= ZOMBIE_GRACE_S:
