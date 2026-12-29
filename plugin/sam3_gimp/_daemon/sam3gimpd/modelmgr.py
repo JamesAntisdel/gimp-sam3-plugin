@@ -880,6 +880,9 @@ class ModelManager:
         PVS: ("Sam3TrackerModel", "Sam3TrackerProcessor"),
     }
 
+    #: ``half -> the prompts it answers``, for messages.
+    PROMPTS = {PCS: "text prompts", PVS: "point and box prompts"}
+
     def _load_locked(self, half: str, dtype_name: str) -> _Loaded:
         """Read and place one half.  Called with that half's load lock held."""
         model_cls_name, proc_cls_name = self.CLASSES[half]
@@ -908,11 +911,13 @@ class ModelManager:
         kwargs: Dict[str, Any] = {"local_files_only": bool(offline)}
         # Weights only from safetensors: a .bin checkpoint is a pickle, and
         # unpickling one runs whatever code it carries.
-        model_kwargs: Dict[str, Any] = dict(kwargs, use_safetensors=True)
+        model_kwargs: Dict[str, Any] = dict(kwargs, use_safetensors=True,
+                                            output_loading_info=True)
         torch_dtype = resolve_torch_dtype(dtype_name)
         try:
             try:
-                model = model_cls.from_pretrained(source, dtype=torch_dtype, **model_kwargs)
+                model, info = model_cls.from_pretrained(source, dtype=torch_dtype,
+                                                        **model_kwargs)
             except TypeError as exc:
                 # transformers <5 spells it `torch_dtype`; keep both spellings
                 # working rather than pinning behaviour to one point release.
@@ -921,14 +926,28 @@ class ModelManager:
                 # checkpoint a second time would only fail again.
                 if "'dtype'" not in str(exc):
                     raise
-                model = model_cls.from_pretrained(source, torch_dtype=torch_dtype,
-                                                  **model_kwargs)
+                model, info = model_cls.from_pretrained(source, torch_dtype=torch_dtype,
+                                                        **model_kwargs)
         except Exception as exc:
             self._last_error = "%s: %s" % (type(exc).__name__, exc)
             raise ApiError(ErrorCode.MODEL_LOAD_FAILED,
                            "could not load %s: %s" % (model_cls_name, exc),
                            {"half": half, "source": source,
                             "error": self._last_error})
+        # from_pretrained only warns about weights the checkpoint lacks and
+        # fills them with random values, so the masks would be noise.  It leaves
+        # out whatever the model can do without, and a complete SAM 3 checkpoint
+        # has all the rest, so any name here means the half cannot work.
+        missing = sorted(info["missing_keys"])
+        if missing:
+            self._last_error = "incomplete checkpoint: %s lacks %d weights" % (
+                model_cls_name, len(missing))
+            raise ApiError(ErrorCode.MODEL_LOAD_FAILED,
+                           "the checkpoint at %s lacks the weights for %s; "
+                           "convert or download SAM 3 again"
+                           % (source, self.PROMPTS[half]),
+                           {"half": half, "source": source, "error": self._last_error,
+                            "missing_count": len(missing), "missing_keys": missing[:8]})
         try:
             processor = proc_cls.from_pretrained(source, **kwargs)
         except Exception as exc:

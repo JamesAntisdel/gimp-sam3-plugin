@@ -168,11 +168,12 @@ def _snapshot(hub_root, rev="rev-a", *, complete=True, ref=True, mtime=None):
 class _FakeTransformers:
     """A ``transformers`` module whose ``from_pretrained`` calls are scripted.
 
-    ``model_load(source, kwargs)`` decides what the model class does; every
-    call is recorded in ``calls`` as ``(class name, source, kwargs)``.
+    ``model_load(source, kwargs)`` decides what the model class does, and
+    ``missing`` maps a model class name to the weights its checkpoint lacks;
+    every call is recorded in ``calls`` as ``(class name, source, kwargs)``.
     """
 
-    def __init__(self, model_load=None):
+    def __init__(self, model_load=None, missing=None):
         self.calls = []
         self.module = types.ModuleType("transformers")
         self.module.__version__ = "5.16.1-fake"
@@ -192,7 +193,9 @@ class _FakeTransformers:
                     outer.calls.append((name, source, dict(kwargs)))
                     if model_load is not None:
                         model_load(source, kwargs)
-                    return _Model()
+                    if not kwargs.get("output_loading_info"):
+                        return _Model()
+                    return _Model(), {"missing_keys": set((missing or {}).get(name, ()))}
             return _Cls
 
         def _processor_class(name):
@@ -211,8 +214,8 @@ class _FakeTransformers:
 
 @pytest.fixture
 def fake_transformers(monkeypatch, fake_torch):
-    def _install(model_load=None):
-        fake = _FakeTransformers(model_load)
+    def _install(model_load=None, missing=None):
+        fake = _FakeTransformers(model_load, missing)
         monkeypatch.setitem(sys.modules, "transformers", fake.module)
         return fake
     return _install
@@ -863,6 +866,26 @@ class TestWeightLoadingHardening:
         model_call, processor_call = fake.calls
         assert model_call[2].get("use_safetensors") is True
         assert "use_safetensors" not in processor_call[2]
+
+    def test_a_half_whose_weights_are_missing_is_refused(self, clean_env, monkeypatch,
+                                                         fake_transformers):
+        """A folder converted from the detector alone has no tracker weights.
+        transformers fills those with random values and only warns."""
+        local = _checkpoint(clean_env.tmp / "detector-only")
+        monkeypatch.setenv(modelmgr.ENV_WEIGHTS_DIR, str(local))
+        names = ["mask_decoder.weight_%03d" % n for n in range(147)]
+        fake_transformers(missing={"Sam3TrackerModel": names})
+        mgr = modelmgr.ModelManager(device="cpu", dtype="float32", configure_hf=False)
+        with pytest.raises(ApiError) as info:
+            mgr.load("pvs")
+        error = info.value
+        assert error.code == ErrorCode.MODEL_LOAD_FAILED
+        assert "point and box prompts" in error.message and str(local) in error.message
+        assert error.detail["missing_count"] == 147
+        assert error.detail["missing_keys"] == names[:8]
+        assert "147" in mgr.describe()["last_error"]
+        mgr.load("pcs")
+        assert mgr.loaded() == ["pcs"], "text prompts need only the detector"
 
     def test_a_bin_only_folder_gets_a_clear_reason(self, clean_env, monkeypatch):
         legacy = _checkpoint(clean_env.tmp / "legacy-ckpt", safetensors=False,
