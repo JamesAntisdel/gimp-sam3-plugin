@@ -19,7 +19,7 @@ Layout::
         sam3gimpd.log       daemon stdout/stderr + logging (rotated)
         crash.log           last unhandled traceback
       weights.json          checkpoint location recorded by the plug-in's Setup
-      hf/                   HF_HOME (weights cache, ~3.6 GB)
+      hf/                   HF_HOME (weights cache, ~3.4 GB)
       models/               optional user-supplied local checkpoints
       venv/                 uv-managed virtualenv holding torch + sam3gimpd
       tools/                downloaded helper binaries (uv)
@@ -400,12 +400,22 @@ def read_json(path: os.PathLike | str) -> Optional[Any]:
 def remove_quiet(path: os.PathLike | str) -> bool:
     """``os.remove`` that swallows "missing" and Windows sharing violations.
 
+    A sharing violation -- a reader such as the plug-in has the file open for
+    a moment -- is retried on :func:`atomic_write_json`'s policy, up to half
+    a second, rather than leaving a stale ``runtime.json`` behind.
+
     Returns True when the file is gone afterwards.
     """
-    try:
-        os.remove(path)
-        return True
-    except OSError as exc:
-        if exc.errno in (errno.ENOENT,):
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.remove(path)
             return True
-        return not os.path.exists(path)
+        except PermissionError:
+            if attempt + 1 >= REPLACE_ATTEMPTS:
+                return not os.path.exists(path)
+            time.sleep(REPLACE_RETRY_S)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT,):
+                return True
+            return not os.path.exists(path)
+    return not os.path.exists(path)

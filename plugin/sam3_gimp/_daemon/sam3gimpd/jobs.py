@@ -327,6 +327,11 @@ class Job:
     result: Optional[JobResult] = None
     superseded_by: Optional[str] = None
     seq: int = 0
+    #: ``time.monotonic()`` twins of ``created_at`` / ``finished_at``, which
+    #: are wall-clock timestamps for reporting.  Retention ages jobs by these,
+    #: so a suspend/resume or a clock step does not expire them all at once.
+    created_mono: float = field(default_factory=time.monotonic)
+    finished_mono: Optional[float] = None
 
     @property
     def is_terminal(self) -> bool:
@@ -526,6 +531,7 @@ class JobManager:
         job.superseded_by = superseded_by
         job.error = error
         job.finished_at = time.time()
+        job.finished_mono = time.monotonic()
         job.fn = None
         cleanup, job.cleanup = job.cleanup, None
         return job, cleanup
@@ -665,7 +671,10 @@ class JobManager:
         except ApiError as exc:
             error = ErrorInfo(exc.code, exc.message, dict(exc.detail))
             LOG.warning("job %s failed: %s: %s", job.job_id, exc.code, exc.message)
-        except Exception as exc:  # noqa: BLE001 -- a job must never kill the worker
+        except BaseException as exc:  # noqa: BLE001 -- a job must never kill the worker
+            # BaseException too: a library calling sys.exit() inside a job
+            # would end the only worker thread, leaving every later job
+            # queued for ever while the daemon still answers /hello.
             trace_id = secrets.token_hex(6)
             LOG.error("job %s crashed [trace %s]\n%s", job.job_id, trace_id,
                       traceback.format_exc())
@@ -676,6 +685,7 @@ class JobManager:
             )
         with self._cv:
             job.finished_at = time.time()
+            job.finished_mono = time.monotonic()
             self._running = None
             if error is not None:
                 job.state = JobState.FAILED
@@ -699,16 +709,20 @@ class JobManager:
 
     # -- retention ---------------------------------------------------------- #
     def _prune_locked(self, now: Optional[float] = None) -> None:
-        """Drop old finished jobs: keep >= ``retain_min_jobs`` and >= 120 s."""
-        now = now or time.time()
+        """Drop old finished jobs: keep >= ``retain_min_jobs`` and >= 120 s.
+
+        ``now`` is a ``time.monotonic()`` reading: ages are measured on the
+        monotonic clock, never the wall clock.
+        """
+        now = now or time.monotonic()
         finished = [j for j in self._jobs.values()
                     if j.is_terminal and not j.pinned]
         if len(finished) <= self.retain_min_jobs:
             return
-        finished.sort(key=lambda j: (j.finished_at or j.created_at))
+        finished.sort(key=lambda j: (j.finished_mono or j.created_mono))
         droppable = len(finished) - self.retain_min_jobs
         for job in finished[:droppable]:
-            age = now - (job.finished_at or job.created_at)
+            age = now - (job.finished_mono or job.created_mono)
             if age >= self.retain_seconds or len(self._jobs) > RETAIN_MAX_JOBS:
                 self._jobs.pop(job.job_id, None)
 

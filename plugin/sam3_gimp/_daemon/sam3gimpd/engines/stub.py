@@ -52,6 +52,7 @@ from ..types import (
 )
 from .base import (
     DEFAULT_CANVAS_SIDE,
+    DEFAULT_CROP_EPSILON,
     BaseEngine,
     EncodedImage,
     EngineInfo,
@@ -507,12 +508,23 @@ class StubEngine(BaseEngine):
 
         canvas = encoded.canvas
         tf = encoded.transform
-        pos = [tf.image_to_canvas(p.x, p.y) for p in prompt.points if int(p.label) == 1]
-        neg = [tf.image_to_canvas(p.x, p.y) for p in prompt.points if int(p.label) != 1]
+        # The wire only asks coordinates to be finite, and 1e308 is.  Clamped
+        # to a canvas-sized margin, the blob arithmetic below cannot overflow
+        # to inf or NaN; an on-canvas prompt is untouched, so its seed -- and
+        # its frame -- stay exactly what they were.
+        margin = float(max(canvas.width, canvas.height))
+
+        def _clamped(x: float, y: float) -> Tuple[float, float]:
+            cx_, cy_ = tf.image_to_canvas(x, y)
+            return (min(max(cx_, -margin), canvas.width + margin),
+                    min(max(cy_, -margin), canvas.height + margin))
+
+        pos = [_clamped(p.x, p.y) for p in prompt.points if int(p.label) == 1]
+        neg = [_clamped(p.x, p.y) for p in prompt.points if int(p.label) != 1]
         box_canvas: Optional[Tuple[float, float, float, float]] = None
         if prompt.box:
-            bx0, by0 = tf.image_to_canvas(prompt.box[0], prompt.box[1])
-            bx1, by1 = tf.image_to_canvas(prompt.box[2], prompt.box[3])
+            bx0, by0 = _clamped(prompt.box[0], prompt.box[1])
+            bx1, by1 = _clamped(prompt.box[2], prompt.box[3])
             box_canvas = (min(bx0, bx1), min(by0, by1), max(bx0, bx1), max(by0, by1))
 
         if box_canvas is not None:
@@ -556,6 +568,11 @@ class StubEngine(BaseEngine):
                 if bbox.x0 <= nx < bbox.x1 and bbox.y0 <= ny < bbox.y1:
                     _subtract_disc(bbox, mask, nx, ny,
                                    max(6.0, 0.42 * min(rx, ry) * scale))
+            if max(mask) < DEFAULT_CROP_EPSILON:
+                # Carved away by a negative click, or only a sliver of feather
+                # on the canvas: nothing a client could select, and the real
+                # engines drop such a mask too (build_instances).
+                continue
             score = base_score * (1.0 - 0.22 * i)
             raws.append(RawInstance(score=round(max(0.1, min(1.0, score)), 4),
                                     bbox=bbox, mask=bytes(mask), label=""))

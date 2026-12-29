@@ -110,7 +110,14 @@ class ProcedureConfig:
 
 
 class Procedure:
-    """Records what the plug-in asks GIMP for."""
+    """Records what the plug-in asks GIMP for.
+
+    ``refusals`` holds the calls GIMP turns down.  Like the real ones they
+    return False and raise nothing, so the menu entry is simply missing.
+    """
+
+    #: What the class declares by itself, ahead of the plug-in's arguments.
+    implicit_arguments = ()
 
     def __init__(self, plugin, name, proc_type, run_func, run_data):
         self.plugin, self.name, self.proc_type = plugin, name, proc_type
@@ -118,7 +125,8 @@ class Procedure:
         self.menu_label = None
         self.menu_paths = []
         self.sensitivity = None          # None == "never set" == GIMP default
-        self.arguments = []              # (kind, name)
+        self.arguments = list(self.implicit_arguments)   # (kind, name)
+        self.refusals = []
         self.image_types = None
         self.returns = []
 
@@ -127,7 +135,16 @@ class Procedure:
         return cls(plugin, name, proc_type, run_func, run_data)
 
     def set_menu_label(self, label): self.menu_label = label
-    def add_menu_path(self, path): self.menu_paths.append(path)
+
+    def add_menu_path(self, path):
+        """GIMP takes an <Image> path only from a procedure whose first
+        argument is the run mode (``gimppluginprocedure.c``)."""
+        if path.startswith("<Image>") and self.arguments[:1] != [("run-mode", "run-mode")]:
+            self.refusals.append(("add_menu_path", path))
+            return False
+        self.menu_paths.append(path)
+        return True
+
     def set_documentation(self, *a): pass
     def set_attribution(self, *a): pass
     def set_image_types(self, kinds): self.image_types = kinds
@@ -141,6 +158,11 @@ class Procedure:
     def add_double_argument(self, name, *a): self._arg("double", name)
     def add_string_argument(self, name, *a): self._arg("string", name)
     def add_choice_argument(self, name, *a): self._arg("choice", name)
+
+    def add_enum_argument(self, name, nick, blurb, enum_type, default, flags):
+        assert isinstance(default, enum_type)
+        self._arg("run-mode" if enum_type is RunMode else "enum", name)
+
     def add_int_return_value(self, name, *a): self.returns.append(name)
 
     def new_return_values(self, status, error):
@@ -148,7 +170,8 @@ class Procedure:
 
 
 class ImageProcedure(Procedure):
-    pass
+    implicit_arguments = (("run-mode", "run-mode"), ("image", "image"),
+                          ("drawables", "drawables"))
 
 
 class PlugIn:
@@ -253,7 +276,7 @@ def test_setup_is_registered_first_and_always_sensitive(entry):
 
     proc = plugin.do_create_procedure("plug-in-sam3-setup")
     assert isinstance(proc, Procedure) and not isinstance(proc, ImageProcedure)
-    assert proc.menu_paths == [entry["MENU_PATH"]]
+    assert proc.menu_paths == [entry["MENU_PATH"]], proc.refusals
     assert proc.menu_label and "et_up" in proc.menu_label
     # The whole bug: unset means "needs an image with a selected drawable".
     assert proc.sensitivity is not None, "Setup left at GIMP's default sensitivity"
@@ -303,6 +326,44 @@ def test_menu_entry_runs_the_setup_dialog(entry, monkeypatch):
     result = proc.run_func(proc, ProcedureConfig(), None)
     assert opened == [1]
     assert result[1] == PDBStatusType.SUCCESS
+
+
+def _needs_setup(entry):
+    """The message a scripted Segment stops with, or None when it goes ahead."""
+    proc = entry["Sam3Plugin"]().do_create_procedure("plug-in-sam3-segment-by-text")
+    return entry["_require_setup"](proc, RunMode.NONINTERACTIVE)
+
+
+def test_nothing_installed_and_nothing_configured_needs_setup(entry, monkeypatch):
+    monkeypatch.delenv("SAM3D_COMMAND", raising=False)
+    assert entry["_env_ready"]() is False
+    assert _needs_setup(entry)[1] == PDBStatusType.EXECUTION_ERROR
+
+
+def test_a_remote_daemon_needs_no_local_environment(entry, monkeypatch):
+    import launcher
+    monkeypatch.delenv("SAM3D_COMMAND", raising=False)
+    launcher.set_configured_remote("http://192.0.2.7:8765", "token")
+    assert _needs_setup(entry) is None
+    proc = entry["Sam3Plugin"]().do_create_procedure("plug-in-sam3-setup")
+    assert "first-time" not in proc.menu_label.lower()
+
+
+def test_a_daemon_command_needs_no_local_environment(entry, monkeypatch):
+    monkeypatch.setenv("SAM3D_COMMAND", "/opt/sam3/sam3gimpd")
+    assert _needs_setup(entry) is None
+
+
+def test_the_readiness_check_survives_unreadable_settings(entry, monkeypatch):
+    """It runs while GIMP registers the plug-in, where an exception hides it."""
+    import launcher
+    monkeypatch.delenv("SAM3D_COMMAND", raising=False)
+
+    def boom():
+        raise OSError("settings.json is gone")
+
+    monkeypatch.setattr(launcher, "configured_remote", boom)
+    assert entry["_env_ready"]() is False
 
 
 def test_the_argument_dialog_has_a_setup_button(entry, monkeypatch):

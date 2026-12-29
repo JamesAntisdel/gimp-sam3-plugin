@@ -64,7 +64,7 @@ import json
 import os
 import threading
 import traceback
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import gi
 
@@ -269,6 +269,28 @@ class _Worker:
             return True
 
 
+class _Prompt(NamedTuple):
+    """One prompt, as it was asked.
+
+    Kept so that a prompt the daemon went away under can be asked again with
+    its own arguments: by the time there is a daemon again, the window may
+    hold another phrase or other points.
+    """
+
+    kind: str                                  # "text" | "points"
+    text: str = ""
+    limit: int = PROMPT_MAX_INSTANCES
+    boxes: Tuple[Dict[str, Any], ...] = ()     # a phrase's example boxes
+    points: Tuple[Dict[str, Any], ...] = ()
+    box: Optional[Tuple[float, ...]] = None    # the points' box
+
+
+class _HeldBySetup(BaseException):
+    """Raised out of the launcher's ``on_event`` to stop it from starting a
+    daemon while Setup is busy.  Not an ``Exception``: the launcher swallows
+    those, so that a broken log callback cannot fail a launch."""
+
+
 # --------------------------------------------------------------------------- #
 # the dialog
 # --------------------------------------------------------------------------- #
@@ -318,9 +340,9 @@ class MainDialog(Gtk.Dialog):
         self._request_counter = 0
         self._latest_request_id = ""
         self._suppress_toggle = False
-        self._last_action: Optional[Callable[[], None]] = None  # replayed after a reconnect
+        self._last_action: Optional[_Prompt] = None  # the running prompt; replayed on reconnect
         self._recovering = False     # a session restart or a re-upload for a replay is in flight
-        self._retrying = False       # the running job is the replay of _last_action
+        self._retrying = False       # the running job is a replay
         self._upload_serial = 0      # bumped per upload; only the newest one is adopted
         self._uploading = False      # an upload is in flight, so there is no image to prompt
         self._upload_projection: Optional[bool] = None  # what the daemon's copy was read from
@@ -328,6 +350,10 @@ class MainDialog(Gtk.Dialog):
         self._point_count = 0
         self._closed_normally = False   # Close / X / Escape, settings saved
         self._closed = False
+        self._setup_busy = False        # Setup is open, or a job it started is still stopping
+        self._setup_workers: List[Callable[[], bool]] = []  # worker_alive() of closed Setups
+        self._setup_poll = 0            # GLib source waiting for those
+        self._start_over = False        # the session being started began before Setup's end
         self._daemon_stale = False      # the running daemon's build != the bundled source
         self._bundled_build: Optional[str] = None
         self._keepalive_source = GLib.timeout_add_seconds(KEEPALIVE_SECONDS, self._keepalive)
@@ -371,6 +397,9 @@ class MainDialog(Gtk.Dialog):
         self.connect("response", self._on_response)
 
         self._job_kind = ""            # "text" | "points": what the running job is
+        self._job_text: Optional[str] = None     # the phrase the running job was asked for
+        self._result_text: Optional[str] = None  # ...and the one ``_result`` came from (Apply)
+        self._running_rid = ""         # request id of the prompt last submitted, until it ends
         self._exemplar_boxes: List[Dict[str, Any]] = []   # PCS example boxes, uploaded space
         self._load_settings()
         self.show_all()
@@ -780,14 +809,26 @@ class MainDialog(Gtk.Dialog):
         thread-safe, and the GTK thread makes GIMP calls of its own (Apply,
         the selection probe on focus-in) at any moment.  Only the network
         half runs on the worker.
+
+        Does nothing while Setup is busy: it stops the daemon to rebuild the
+        environment, and one started from here would run from half of it.
+        :meth:`_after_setup` starts the session then.
         """
-        if self._closed:
+        if self._closed or self._setup_busy:
             return False
         stub = self._stub
         serial = self._begin_upload()
         uploaded, read_error = self._read_for_upload()
         projection = self._projection_wanted()
         existing = self._client
+
+        def _on_event(kind: str, message: str) -> None:
+            if kind == "spawn" and self._setup_busy:
+                raise _HeldBySetup("Setup is open")
+            # The priority of the worker's own result, so that an event queued
+            # before a failure is not shown after it, in place of the error.
+            GLib.idle_add(self._set_status, "%s: %s" % (kind, message),
+                          priority=GLib.PRIORITY_DEFAULT)
 
         def _work() -> Dict[str, Any]:
             payload: Dict[str, Any] = {"projection": projection}
@@ -798,9 +839,7 @@ class MainDialog(Gtk.Dialog):
                 launch = launcher_mod.find_or_spawn(
                     parent_pid=_gimp_pid(),
                     stub=stub,
-                    on_event=lambda kind, msg: GLib.idle_add(
-                        self._set_status, "%s: %s" % (kind, msg)
-                    ),
+                    on_event=_on_event,
                 )
                 payload["launch"] = launch
                 client = launch.client
@@ -864,19 +903,22 @@ class MainDialog(Gtk.Dialog):
             source_height=uploaded.geometry.source_height,
         )
 
-    def _begin_upload(self) -> int:
-        """Start an upload: from here until it lands there is no image to prompt.
-
-        The request id moves on as well, so anything still running against
-        the old image comes back stale and is dropped, and the serial makes
-        a later upload win over an earlier one still in flight.
-        """
+    def _supersede(self) -> None:
+        """Whatever is in flight is for an image or a daemon that no longer
+        counts: move the upload serial and the request id on, so that it comes
+        back stale and is dropped."""
         self._upload_serial += 1
-        self._uploading = True
+        self._uploading = False
         self._accepted = None
         self._next_request_id()
         if self._canvas is not None:
             _quiet(lambda: self._canvas.set_busy(False))
+
+    def _begin_upload(self) -> int:
+        """Start an upload: from here until it lands there is no image to
+        prompt, and a later upload wins over this one."""
+        self._supersede()
+        self._uploading = True
         return self._upload_serial
 
     def _reupload(self) -> None:
@@ -933,20 +975,29 @@ class MainDialog(Gtk.Dialog):
         if serial is not None and serial != self._upload_serial:
             return False  # a newer upload has started since; it decides
         self._uploading = False
+        start_over, self._start_over = self._start_over, False
         if error is not None:
+            if start_over or (self._setup_busy and self._client is None):
+                # It failed on what Setup was changing.  The end of Setup
+                # starts it again, now if that has passed already; a prompt
+                # waiting for the session goes on waiting.
+                self._set_status("Connecting to the daemon when Setup has finished…")
+                self._start_session()
+                return False
             if restart_on_error and _is_transport_error(error):
                 # The daemon went away under the upload: restart it.  A
                 # replay the upload was for stays pending in _last_action.
                 self._recovering = False
                 if self._restart_daemon(error):
                     return False
-            # The button is in the row below the status line now; say so.
-            hint = ("  Open Setup / Doctor (bottom left) to install or repair the environment."
+            # What to do comes first, where the status line cannot cut it off.
+            hint = ("Open Setup / Doctor (bottom left) to install or repair the environment."
                     if not self._recovering else
-                    "  Open Setup / Doctor (bottom left) if this keeps happening.")
+                    "Open Setup / Doctor (bottom left) if this keeps happening.")
             self._recovering = False
             self._last_action = None
-            self._set_status(_explain(error) + hint)
+            text = _explain(error)
+            self._set_status("%s  %s" % (hint, text.split("\n", 1)[0]), detail=text)
             self._progress.set_text("Not connected")
             return False
         if not isinstance(payload, dict):
@@ -977,11 +1028,10 @@ class MainDialog(Gtk.Dialog):
             )
         if self._recovering:
             self._recovering = False
-            action, self._last_action = self._last_action, None
-            if action is not None:
+            prompt, self._last_action = self._last_action, None
+            if prompt is not None:
                 self._set_status("Reconnected; repeating the last prompt…")
-                self._retrying = True
-                action()
+                self._send_prompt(prompt, replay=True)
         if accepted is not None and payload.get("projection") != self._projection_wanted():
             # The switch moved while these pixels were on their way.
             self._reupload()
@@ -994,7 +1044,8 @@ class MainDialog(Gtk.Dialog):
         result goes with it -- list, ``_result``, Apply -- unless the daemon
         says these are the very pixels the result was computed on (the same
         image id at the same size: a reconnect, or an evicted image uploaded
-        again), in which case it is shown again, ticks and all.
+        again), in which case it is shown again, ticks and all.  The points
+        and box of a prompt waiting to be repeated stay with it.
         """
         geometry = uploaded.geometry
         previous = self._geometry
@@ -1005,6 +1056,11 @@ class MainDialog(Gtk.Dialog):
         result = self._result
         keep = (result is not None and same_size
                 and getattr(result, "image_id", None) == accepted.image_id)
+        waiting = self._last_action if self._recovering else None
+        if waiting is not None and not same_size:
+            # Coordinates on pixels of another size mean nothing on these.
+            waiting = waiting._replace(boxes=()) if waiting.kind == "text" else None
+            self._last_action = waiting
         self._geometry = geometry
         self._accepted = accepted
         self._upload_projection = projection
@@ -1021,25 +1077,30 @@ class MainDialog(Gtk.Dialog):
                 self._set_visible(instance_id, shown)
             self._refresh_instance_list()
         else:
-            self._clear_result(forget_boxes=not same_size)
+            self._clear_result(forget_boxes=not same_size,
+                               keep_points=waiting is not None and waiting.kind == "points")
 
-    def _clear_result(self, forget_boxes: bool = False) -> None:
+    def _clear_result(self, forget_boxes: bool = False, keep_points: bool = False) -> None:
         """Drop the result, and the point prompt that produced it.
 
         ``forget_boxes`` drops the text prompt's example boxes as well, for
         pixels of a different size, where their coordinates mean nothing.
+        ``keep_points`` leaves the point prompt, which is about to run again.
         """
         self._result = None
+        self._result_text = None
         self._blob = b""
         self._instances = []
         self._visible = {}
-        self._pvs_box = None
         if forget_boxes:
             self._exemplar_boxes = []
         if self._canvas is not None:
             _quiet(lambda: self._canvas.set_result({}, b"", keep_view=True))
+        if not keep_points:
+            self._pvs_box = None
             self._point_count = 0     # so the canvas's points-changed is not a "Backspace"
-            _quiet(self._canvas.clear_points)
+            if self._canvas is not None:
+                _quiet(self._canvas.clear_points)
             self._sync_canvas_boxes()
         self._refresh_instance_list(rebuild=True)
 
@@ -1073,17 +1134,19 @@ class MainDialog(Gtk.Dialog):
                 "The daemon no longer holds this image; uploading it again…")
         return False
 
-    def _restart_daemon(self, error: BaseException) -> bool:
+    def _restart_daemon(self, error: BaseException, force: bool = False) -> bool:
         """Find or spawn the daemon again (the launcher deletes the stale
         ``runtime.json`` and starts a fresh process) and upload the image to
-        it; ``_on_session_ready`` then replays ``_last_action`` once."""
-        if not _is_transport_error(error) or self._recovering:
+        it; ``_on_session_ready`` then replays ``_last_action`` once.  While
+        Setup is busy the session is only dropped here, and started again by
+        :meth:`_after_setup`.  ``force`` restarts whatever the error is."""
+        if self._recovering or not (force or _is_transport_error(error)):
             return False
         old_client, old_launch = self._client, self._launch
         self._client = None
         self._launch = None
-        self._accepted = None
         self._hello = None
+        self._supersede()
         self._recovering = True
 
         def _drop() -> None:
@@ -1094,7 +1157,9 @@ class MainDialog(Gtk.Dialog):
 
         threading.Thread(target=_drop, name="sam3-drop", daemon=True).start()
         reason = str(error).split(" -- ", 1)[0] or type(error).__name__
-        self._set_status("The daemon went away (%s). Restarting it…" % reason)
+        self._set_status("The daemon went away (%s). %s" % (
+            reason, "Reconnecting when Setup has finished…" if self._setup_busy
+            else "Restarting it…"))
         self._progress.set_text("Reconnecting")
         self._start_session()
         return True
@@ -1106,17 +1171,28 @@ class MainDialog(Gtk.Dialog):
         if getattr(self, "_closed", False):
             return False
         client = self._client
-        if client is None or self._recovering or self._worker.busy:
+        if client is None or self._recovering or self._setup_busy or self._worker.busy:
             return True
-        self._worker.submit(lambda: client.hello(check=False), self._on_keepalive)
+        rid = self._latest_request_id
+        self._worker.submit(
+            lambda: client.hello(check=False),
+            lambda hello, error: self._on_keepalive(hello, error, rid, client))
         return True
 
-    def _on_keepalive(self, hello: Any, error: Optional[BaseException]) -> bool:
+    def _on_keepalive(self, hello: Any, error: Optional[BaseException],
+                      request_id: Optional[str] = None, client: Any = None) -> bool:
         if getattr(self, "_closed", False):
             return False
+        if client is not None and client is not self._client:
+            return False  # about a daemon the session has already left
         if error is None:
             return self._on_hello(hello, None)
-        self._last_action = None       # nothing to replay: the user did not ask
+        # Nothing to replay -- unless the user prompted while the /hello was
+        # on the wire: that prompt is failing against the same dead daemon,
+        # its error comes back stale once the restart below has moved the
+        # request id on, and the replay is all that brings it to the new one.
+        if request_id is None or request_id == self._latest_request_id:
+            self._last_action = None
         if not self._recover_from(error):
             self._set_status(_explain(error))
         return False
@@ -1232,6 +1308,7 @@ class MainDialog(Gtk.Dialog):
     def _submit_prompt(self, rid: str, work: Callable[[], Any]) -> None:
         """Run a prompt on the worker; its answer is handled only while ``rid``
         is still the latest request."""
+        self._running_rid = rid
         self._worker.submit(
             work, lambda result, error, rid=rid: self._on_prompt_done(result, error, rid))
 
@@ -1240,36 +1317,98 @@ class MainDialog(Gtk.Dialog):
         if not text:
             self._set_status("Type a noun phrase first — “red car”, not “the car on the left”.")
             return
+        self._send_prompt(_Prompt("text", text=text, limit=self._max_instances_value(),
+                                  boxes=tuple(self._exemplar_boxes)))
+
+    def _segment_points(self) -> None:
+        points = self._current_points()
+        box = self._current_pvs_box()
+        if not points and box is None:
+            return
+        self._send_prompt(_Prompt("points", points=tuple(points),
+                                  box=None if box is None else tuple(box)))
+
+    def _send_prompt(self, prompt: _Prompt, replay: bool = False) -> None:
+        """Ask the daemon ``prompt``.  While the session is coming back it
+        waits instead, in place of any older one, and runs as the replay."""
+        if self._recovering:
+            self._last_action = prompt
+            self._set_status("Reconnecting to the daemon; the prompt runs when it is back…")
+            return
         if not self._ready_to_prompt():
             return
         client = self._client
         image_id = self._accepted.image_id
         rid = self._next_request_id()
+        # Claimed here, on the GTK thread, in the order the user prompted:
+        # left to the worker, the latest id was whichever thread reached the
+        # client last, and the newest prompt's result could come back stale.
+        client.claim_request_id(image_id, rid)
         progress = self._progress_callback(rid)
-        limit = self._max_instances_value()
-        boxes = list(self._exemplar_boxes) if self._daemon_takes_boxes() else None
+        if prompt.kind == "text":
+            work, message = self._text_job(prompt, client, image_id, rid, progress)
+        else:
+            work, message = self._points_job(prompt, client, image_id, rid, progress)
+        self._last_action = prompt
+        self._retrying = replay
+        self._job_kind = prompt.kind
+        self._job_text = prompt.text or None
+        self._begin_job(message)
+        self._submit_prompt(rid, work)
+
+    def _text_job(self, prompt: _Prompt, client: Any, image_id: str, rid: str,
+                  progress: Callable[[Any], None]) -> Tuple[Callable[[], Any], str]:
+        """The worker's half of a text prompt, and what the status line says."""
+        boxes = list(prompt.boxes) if self._daemon_takes_boxes() else None
         # The canvas shows exactly the boxes this prompt carries: a point
         # prompt's box is not part of a text prompt.
         self._pvs_box = None
         self._sync_canvas_boxes()
+        self._remember_prompt(prompt.text)
 
         def _work() -> Any:
             return client.run_text(
                 image_id,
-                text,
+                prompt.text,
                 request_id=rid,
+                claim=False,
                 score_threshold=PROMPT_SCORE_FLOOR,
-                max_instances=limit,
+                max_instances=prompt.limit,
                 boxes=boxes,
                 on_progress=progress,
             )
 
-        self._last_action = self._segment_text
-        self._job_kind = "text"
-        self._remember_prompt(text)
-        self._begin_job("Segmenting “%s”%s…" % (
-            text, (" with %d example box(es)" % len(boxes)) if boxes else ""))
-        self._submit_prompt(rid, _work)
+        return _work, "Segmenting “%s”%s…" % (
+            prompt.text, (" with %d example box(es)" % len(boxes)) if boxes else "")
+
+    def _points_job(self, prompt: _Prompt, client: Any, image_id: str, rid: str,
+                    progress: Callable[[Any], None]) -> Tuple[Callable[[], Any], str]:
+        """The worker's half of a point prompt, and what the status line says."""
+        points = list(prompt.points)
+        box = None if prompt.box is None else list(prompt.box)
+        # SAM's three alternative candidates exist to resolve the ambiguity
+        # of ONE click (whole object, part, sub-part).  Once a second point
+        # -- or a box -- says which of those was meant, asking for three
+        # again returns guesses the extra prompt was supposed to remove,
+        # which is what "add too many points and it gets lost" looked like.
+        multimask = len(points) == 1 and box is None
+
+        def _work() -> Any:
+            return client.run_points(
+                image_id,
+                points,
+                box=box,
+                request_id=rid,
+                claim=False,
+                multimask=multimask,
+                max_instances=3 if multimask else 1,
+                on_progress=progress,
+            )
+
+        if box is not None and not points:
+            return _work, "Refining from a box…"
+        return _work, "Refining from %d point(s)%s…" % (
+            len(points), " and a box" if box is not None else "")
 
     def _current_pvs_box(self) -> Optional[List[float]]:
         """The point prompt's box, while the canvas still draws it.
@@ -1290,44 +1429,6 @@ class MainDialog(Gtk.Dialog):
                 self._pvs_box = None
                 return None
         return [float(v) for v in box]
-
-    def _segment_points(self) -> None:
-        points = self._current_points()
-        box = self._current_pvs_box()
-        if not points and box is None:
-            return
-        if not self._ready_to_prompt():
-            return
-        client = self._client
-        image_id = self._accepted.image_id
-        rid = self._next_request_id()
-        progress = self._progress_callback(rid)
-        # SAM's three alternative candidates exist to resolve the ambiguity
-        # of ONE click (whole object, part, sub-part).  Once a second point
-        # -- or a box -- says which of those was meant, asking for three
-        # again returns guesses the extra prompt was supposed to remove,
-        # which is what "add too many points and it gets lost" looked like.
-        multimask = len(points) == 1 and box is None
-
-        def _work() -> Any:
-            return client.run_points(
-                image_id,
-                points,
-                box=box,
-                request_id=rid,
-                multimask=multimask,
-                max_instances=3 if multimask else 1,
-                on_progress=progress,
-            )
-
-        self._last_action = self._segment_points
-        self._job_kind = "points"
-        if box is not None and not points:
-            self._begin_job("Refining from a box…")
-        else:
-            self._begin_job("Refining from %d point(s)%s…" % (
-                len(points), " and a box" if box is not None else ""))
-        self._submit_prompt(rid, _work)
 
     # ------------------------------------------------------------------ #
     # canvas click mode
@@ -1388,7 +1489,29 @@ class MainDialog(Gtk.Dialog):
                             "label": int(point[2]) if len(point) > 2 else 1})
         return out
 
+    def _drop_running_point_job(self) -> None:
+        """The points a running point job was asked about are gone: move the
+        request id on so its result is dropped as stale when it lands,
+        rather than showing a mask for points no longer on the canvas, and
+        end the busy state it would have ended.  One waiting for the session
+        to come back is forgotten."""
+        waiting = self._last_action
+        if self._recovering and waiting is not None and waiting.kind == "points":
+            self._last_action = None
+        if self._job_kind != "points" or self._running_rid != self._latest_request_id:
+            return
+        self._next_request_id()
+        self._running_rid = ""
+        self._last_action = None
+        self._retrying = False
+        if self._canvas is not None:
+            _quiet(lambda: self._canvas.set_busy(False))
+        self._update_device_line()
+
     def _clear_points(self) -> None:
+        self._drop_running_point_job()
+        if self._last_action is not None:
+            self._last_action = self._last_action._replace(boxes=())
         self._exemplar_boxes = []
         self._pvs_box = None
         if self._canvas is not None:
@@ -1490,11 +1613,16 @@ class MainDialog(Gtk.Dialog):
         step; hop back onto the GTK loop before touching a widget."""
 
         def _on_progress(status: Any) -> None:
+            # The worker queues the job's result at PRIORITY_DEFAULT; progress
+            # queued at the idle default would run *after* it whenever both
+            # were waiting, and leave the finished bar on "90%  decoding".
+            # Same priority, so they run in the order they were queued.
             GLib.idle_add(
                 self._on_progress,
                 float(getattr(status, "progress", 0.0) or 0.0),
                 str(getattr(status, "stage", "") or getattr(status, "state", "")),
                 request_id,
+                priority=GLib.PRIORITY_DEFAULT,
             )
 
         return _on_progress
@@ -1518,7 +1646,7 @@ class MainDialog(Gtk.Dialog):
             return False  # stale (API.md §10)
         self._progress.set_fraction(max(0.0, min(1.0, fraction)))
         if str(stage).startswith("loading"):
-            # A cold start: the daemon is reading a 3.6 GB checkpoint and
+            # A cold start: the daemon is reading a 3.4 GB checkpoint and
             # initialising CUDA.  Named, so it does not read as a freeze.
             self._progress.set_text("Loading model (first use after start; can take a minute)…")
         else:
@@ -1548,6 +1676,7 @@ class MainDialog(Gtk.Dialog):
                      and getattr(result, "request_id", "") != self._latest_request_id)
             if stale or (result is None and error is None and self._worker.busy):
                 return False
+        self._running_rid = ""
         self._segment_button.set_sensitive(True)
         if self._canvas is not None:
             try:
@@ -1558,7 +1687,8 @@ class MainDialog(Gtk.Dialog):
 
         retried, self._retrying = self._retrying, False
         if error is not None:
-            if not retried and self._recover_from(error):
+            # A replay that Setup stopped the daemon under has not had its turn.
+            if (not retried or self._setup_busy) and self._recover_from(error):
                 return False
             self._set_status(_explain(error))
             self._last_action = None
@@ -1579,6 +1709,7 @@ class MainDialog(Gtk.Dialog):
             return False  # computed on pixels the dialog has since replaced
 
         self._result = result
+        self._result_text = self._job_text
         self._blob = b"".join(inst.mask for inst in result.instances)
         self._adopt_result(result)
         if self._device_pending():
@@ -1700,7 +1831,7 @@ class MainDialog(Gtk.Dialog):
             if rebuild or ids_shown != ids_now:
                 self._store.clear()
                 for inst in self._instances:
-                    label = inst.label or "instance %d" % inst.instance_id
+                    label = _display_label(inst)
                     below = float(inst.score) < threshold
                     self._store.append([
                         self._is_visible(inst.instance_id) and not below,
@@ -1791,6 +1922,7 @@ class MainDialog(Gtk.Dialog):
         if count > 0 or self._current_pvs_box() is not None:
             self._segment_points()
         else:
+            self._drop_running_point_job()
             self._set_status("Points cleared. The last result is kept; click to start again.")
 
     def _on_canvas_box(self, _widget: Gtk.Widget, x0: float, y0: float,
@@ -1885,7 +2017,9 @@ class MainDialog(Gtk.Dialog):
             selection_op=self._op_combo.get_active_id() or "replace",
             post=self.post_ops(),
             duplicate_layer=bool(self._duplicate_layer.get_active()),
-            group_name=self._prompt_entry.get_text().strip(),
+            # The phrase the result came from, not whatever the prompt box
+            # holds now: the user may have typed the next one already.
+            group_name=self._result_text or "",
             path_space=outputs_mod.Space.CANVAS,
         )
 
@@ -1906,7 +2040,7 @@ class MainDialog(Gtk.Dialog):
             self._result.header,
             self._blob,
             source=source,
-            prompt_text=self._prompt_entry.get_text().strip() or None,
+            prompt_text=self._result_text or None,
         )
 
     def _contours(self, instances: Sequence[Any]) -> Optional[Dict[int, Any]]:
@@ -2106,8 +2240,18 @@ class MainDialog(Gtk.Dialog):
     # ------------------------------------------------------------------ #
     # misc
     # ------------------------------------------------------------------ #
-    def _set_status(self, text: str) -> bool:
-        self._status.set_markup('<span alpha="80%%">%s</span>' % GLib.markup_escape_text(text))
+    def _set_status(self, text: str, detail: str = "") -> bool:
+        """Show ``text`` on the status line, with its line breaks folded: the
+        label's height is part of the window's minimum height, and the log in
+        a start error would push the buttons off the screen.  The tooltip has
+        the lines as they are, or ``detail`` where there is more to say."""
+        if getattr(self, "_closed", False):
+            # Also the launcher's on_event callback, which the handshake can
+            # keep queueing for a minute after the window closed.
+            return False
+        self._status.set_markup('<span alpha="80%%">%s</span>'
+                                % GLib.markup_escape_text(" ".join(text.split())))
+        self._status.set_tooltip_text(_clip_lines(detail or text))
         return False
 
     def _open_setup(self, page: Optional[str] = None) -> None:
@@ -2119,18 +2263,67 @@ class MainDialog(Gtk.Dialog):
             return
         if page is None:
             page = "install" if (self._client is not None or self._daemon_stale) else "doctor"
-        dialog = module.SetupDialog(self, page=page)
+        # Setup stops the daemon before it rebuilds the environment, and its
+        # window runs a main loop in which this one's timers and answers
+        # still arrive: from here to _after_setup none of them may start one.
+        self._setup_busy = True
+        if self._setup_poll:
+            GLib.source_remove(self._setup_poll)
+            self._setup_poll = 0
+        dialog = None
         try:
+            dialog = module.SetupDialog(self, page=page)
             dialog.run()
         finally:
-            dialog.destroy()
-        # Setup was most likely opened because the daemon would not start.  If
-        # there is still no session, try again now rather than making the user
-        # close this window and reopen it to find out whether the repair took.
-        if self._client is None and not self._recovering and not self._worker.busy:
+            if dialog is not None:
+                worker_alive = getattr(dialog, "worker_alive", None)
+                if callable(worker_alive):
+                    self._setup_workers.append(worker_alive)
+                dialog.destroy()
+            if self._await_setup():
+                if self._client is None:
+                    self._set_status("Waiting for Setup to finish stopping…")
+                self._setup_poll = GLib.timeout_add(200, self._await_setup)
+
+    def _await_setup(self) -> bool:
+        """True while a job of a Setup that was closed is still stopping: an
+        install cancelled by Close takes a moment to end its child processes.
+        Polled for with ``GLib.timeout_add``, never joined -- this is the GTK
+        thread.  Once they have all ended, :meth:`_after_setup` runs."""
+        if not self._closed and any(alive() for alive in self._setup_workers):
+            return True
+        self._setup_poll = 0
+        self._setup_workers = []
+        self._setup_busy = False
+        if not self._closed:
+            self._after_setup()
+        return False
+
+    def _after_setup(self) -> None:
+        """Setup is over, and it may have repaired, stopped or replaced the
+        daemon.  Without a session, start one; with one, ask its daemon
+        ``/hello`` once, for the device line or to find that it has gone."""
+        client = self._client
+        if client is None:
+            if self._uploading:
+                self._start_over = True    # a start from before: once more if it fails
+                return
             self._set_status("Connecting to the daemon…")
             self._progress.set_text("Connecting…")
             self._start_session()
+            return
+        self._worker.submit(
+            lambda: client.hello(check=False),
+            lambda hello, error: self._on_setup_hello(client, hello, error))
+
+    def _on_setup_hello(self, client: Any, hello: Any, error: Optional[BaseException]) -> bool:
+        if self._closed or client is not self._client:
+            return False  # a prompt or an upload has found out already
+        if error is None:
+            return self._on_hello(hello, None)
+        # Whatever is wrong with it, the launcher finds or starts the right one.
+        self._restart_daemon(error, force=True)
+        return False
 
     def _on_response(self, _dialog: Gtk.Dialog, response: int) -> None:
         if response == RESPONSE_SETUP:
@@ -2285,6 +2478,21 @@ def _source_layer(image: Any, drawable: Any) -> Any:
         return drawable
 
 
+def _display_label(inst: Any) -> str:
+    """An instance's label as its list row shows it.
+
+    Labels come from the daemon.  Canvas instances are cleaned when they are
+    built (``canvas.clean_label``); the client's own, listed when there is
+    no canvas, are cleaned here the same way: a lone surrogate would
+    raise inside the result's idle callback and leave the window on
+    "Segmenting…", and a NUL would cut the row short.
+    """
+    clean = getattr(canvas_mod, "clean_label", None)
+    label = getattr(inst, "label", "")
+    label = clean(label) if callable(clean) else str(label or "")
+    return label or "instance %d" % int(inst.instance_id)
+
+
 def _is_image_gone(error: BaseException) -> bool:
     """The daemon no longer holds the image (``404 image_not_found``, or a
     queued job that failed for the same reason).  ``API.md`` §6.2: upload
@@ -2309,6 +2517,14 @@ def _explain(error: BaseException) -> str:
     name = type(error).__name__
     text = str(error) or name
     return text if text.startswith(name) else "%s: %s" % (name, text)
+
+
+def _clip_lines(text: str, head: int = 3, tail: int = 12) -> str:
+    """The first and last lines of a long text; a tooltip cannot scroll."""
+    lines = text.splitlines()
+    if len(lines) <= head + tail:
+        return text
+    return "\n".join(lines[:head] + ["…"] + lines[-tail:])
 
 
 def _read_json_quiet(path: str) -> Any:

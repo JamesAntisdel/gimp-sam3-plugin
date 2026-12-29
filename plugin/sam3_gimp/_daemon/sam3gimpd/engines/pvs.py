@@ -389,13 +389,17 @@ class PvsEngine(BaseEngine):
                 except (TypeError, ValueError) as exc:
                     if not use_cache:
                         raise
-                    # The cached embedding was not accepted this way; re-encode
-                    # from pixels for this prompt and stop trying to reuse it.
-                    self._warn("embedding reuse failed (%s); re-encoding", exc)
-                    self._embedding_kwarg = None
-                    self._embedding_reuse = False
+                    # Either the cached embedding was not accepted this way or
+                    # the prompt itself was refused, and only a pass from
+                    # pixels tells which.  If it fails as well, the error is
+                    # the request's and propagates with reuse left as it was;
+                    # if it works, the cache was the problem -- stop reusing it.
                     moved = _pixel_inputs(processor)
                     outputs = model(**_with_multimask(forward_kwargs_for(moved), model))
+                    self._warn("embedding reuse failed (%s); re-encoded from pixels, "
+                               "and will from now on", exc)
+                    self._embedding_kwarg = None
+                    self._embedding_reuse = False
             rep.stage(Stage.DECODING, 0.0)
             # Inside run(), so that NaN masks or scores get the float32 retry.
             candidates = self._candidates(outputs, canvas)

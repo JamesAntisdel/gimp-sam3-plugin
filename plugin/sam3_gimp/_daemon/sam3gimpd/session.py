@@ -210,8 +210,15 @@ class ImageSession:
 
     @property
     def bytes_estimate(self) -> int:
+        """Pixels plus the embedding, read from the embedding *now* when it
+        keeps its own ``bytes_estimate``: an engine adds to it after the
+        encode -- the PVS half arrives on the first click -- and a figure
+        frozen at :meth:`mark_ready` never saw that."""
         with self._lock:
-            return (len(self.pixels) if self.pixels else 0) + int(self.embedding_bytes)
+            live = getattr(self.embedding, "bytes_estimate", None)
+            embedded = (live if isinstance(live, int) and not isinstance(live, bool)
+                        else self.embedding_bytes)
+            return (len(self.pixels) if self.pixels else 0) + int(embedded)
 
     def touch(self, now: Optional[float] = None) -> float:
         with self._lock:

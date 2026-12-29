@@ -587,8 +587,6 @@ def build_instances(canvas: Size,
     stub and the real engines:
 
     * instances are sorted by **descending score**;
-    * ``max_instances`` clips the list and the second return value says whether
-      anything was dropped (``truncated``);
     * the bbox is the tight bounds of ``mask >= crop_epsilon``, padded by ``pad``
       and clipped to the canvas, so ``mask_width == bbox.width``,
       ``mask_height == bbox.height`` and ``blob_length == w * h`` hold by
@@ -596,7 +594,10 @@ def build_instances(canvas: Size,
     * a mask with no pixel at or above ``crop_epsilon`` is dropped.  Nothing
       of it could be selected at any threshold a client can set, so it would
       be an entry in the instance list that does nothing -- and an instance
-      with a zero-area bbox would be rejected by ``ResultHeader.validate``.
+      with a zero-area bbox would be rejected by ``ResultHeader.validate``;
+    * ``max_instances`` then clips what is left, and the second return value
+      says whether that dropped a mask (``truncated``).  Empty masks are
+      skipped first, so two of them at the top cannot crowd out a real one.
 
     numpy is used when it is importable (the real engines have it) and skipped
     entirely otherwise (the stub path), which keeps ``--stub`` numpy-free.
@@ -608,10 +609,8 @@ def build_instances(canvas: Size,
 
     kept = [m for m in masks if float(m.score) >= float(score_threshold)]
     kept.sort(key=lambda m: float(m.score), reverse=True)
+    limit = None if max_instances is None else int(max_instances)
     truncated = False
-    if max_instances is not None and len(kept) > int(max_instances):
-        kept = kept[:int(max_instances)]
-        truncated = True
 
     out: List[RawInstance] = []
     for cm in kept:
@@ -637,6 +636,11 @@ def build_instances(canvas: Size,
 
         if bounds is None:
             continue
+        if limit is not None and len(out) >= limit:
+            # A real mask beyond the limit: that, not an empty one, is a
+            # truncation.
+            truncated = True
+            break
         bbox = _pad_clip(bounds, canvas, pad)
         if arr is not None:
             blob = arr[bbox.y0:bbox.y1, bbox.x0:bbox.x1].tobytes()
@@ -1015,6 +1019,14 @@ def move_inputs(inputs: Any, device: str, dtype: Any = None) -> Dict[str, Any]:
     Floating tensors are cast to the model dtype; integer tensors (input ids,
     point labels, attention masks) are left alone, because casting them to
     bf16 is a classic and very confusing source of garbage output.
+
+    A floating prompt tensor -- the processor's ``input_*`` points and boxes
+    -- that is not finite *after* the cast is refused with ``bad_request``:
+    1e39 is inf in float32 and anything past 65504 is inf in float16.  Fed to
+    the model it comes back as NaN masks, which :meth:`~sam3gimpd.modelmgr.
+    ModelManager.run` would take for a precision failure and answer by moving
+    the whole process to float32 for good.  An ``ApiError`` is never taken
+    for one.
     """
     import torch  # noqa: PLC0415
 
@@ -1025,6 +1037,12 @@ def move_inputs(inputs: Any, device: str, dtype: Any = None) -> Dict[str, Any]:
             value = value.to(device)
             if dtype is not None and value.is_floating_point():
                 value = value.to(dtype)
+            if (str(key).startswith("input_") and value.is_floating_point()
+                    and not bool(torch.isfinite(value).all())):
+                raise ApiError(ErrorCode.BAD_REQUEST,
+                               "%s holds a coordinate that is out of range for the "
+                               "model (not finite in %s)" % (key, dtype or value.dtype),
+                               {"field": str(key)})
         out[key] = value
     return out
 

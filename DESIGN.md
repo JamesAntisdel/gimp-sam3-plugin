@@ -152,8 +152,8 @@ So: **HTTP/1.1 with binary bodies** (`application/octet-stream` for pixels and m
 everything else). The plug-in uses stdlib `http.client`; the daemon can use any server library.
 `curl` works against it. A browser can hit `/status`.
 
-The daemon writes `%LOCALAPPDATA%\sam3-gimp\runtime.json` — `{port, token, pid, version,
-started_at}` — and the plug-in sends the token as a bearer header. `%LOCALAPPDATA%` is
+The daemon writes `%LOCALAPPDATA%\sam3-gimp\runtime.json` — `{port, token, proof_key, pid,
+version, started_at}` — and the plug-in sends the token as a bearer header. `%LOCALAPPDATA%` is
 user-scoped; on Linux and macOS the data directory is created private (mode 0700, files 0600).
 
 ### Endpoints
@@ -292,7 +292,7 @@ All registered as PDB procedures so it is scriptable from Script-Fu and other pl
   the vision backbone in VRAM. It has not been measured yet. If both loaded exceed ~8 GB, either
   share the backbone weights or swap engines on demand; the answer decides whether 8 GB cards
   can hold both engines at once.
-- **Weights location:** set `HF_HOME` to `%LOCALAPPDATA%\sam3-gimp\hf` so the ~3.6 GB cache lives
+- **Weights location:** set `HF_HOME` to `%LOCALAPPDATA%\sam3-gimp\hf` so the ~3.4 GB cache lives
   somewhere the Doctor panel can show and clear. Also accept a **local path** for users who
   downloaded weights another way, and convert Meta's original `sam3.pt` on request — the gated
   flow is the main friction point, so give it more than one exit.
@@ -307,8 +307,8 @@ for an install to fail. **The bootstrap flow is a design pillar.**
 
 1. First run detects no environment at `%LOCALAPPDATA%\sam3-gimp\`.
 2. The Setup dialog downloads `uv` (one exe, checked against its published SHA-256), creates a
-   venv with a pinned Python, installs PyTorch from the PyTorch wheel index (`torch==2.9.0`,
-   `torchvision==0.24.0`; CUDA 12.8, ROCm 6.4 or CPU builds, or PyPI on Apple Silicon), then
+   venv with a pinned Python, installs PyTorch from the PyTorch wheel index (`torch==2.13.0`,
+   `torchvision==0.28.0`; CUDA 13.0, ROCm 7.1 or CPU builds, or PyPI on Apple Silicon), then
    installs the daemon from the plug-in's own `_daemon` folder with its `[runtime]` extra
    (`transformers` pinned exactly) — live log + progress bar inside GIMP. Idempotent and
    resumable if GIMP is closed mid-install. The daemon is never installed by name: the `sam3d`
@@ -332,7 +332,7 @@ only the daemon and its `[runtime]` extra there, never torch.
 | GIMP 3.0.0 on Windows had broken Python plug-ins (GTK/Pango runtime) | High | Require 3.0.4+; diagnostic reports the exact import failure |
 | Two engines may duplicate the backbone in VRAM | High (for 8 GB cards) | Measure; share weights or swap engines |
 | `transformers` v5 SAM3 API churn | Medium | Pin exact versions; HTTP API isolates plug-in from daemon internals |
-| 0.9B F32 ≈ 3.6 GB download | Medium | bf16 at load; check for an fp16 safetensors variant; local-path option |
+| 0.9B F32 ≈ 3.4 GB download | Medium | bf16 at load; check for an fp16 safetensors variant; local-path option |
 | Remote daemon traffic is plain HTTP | Medium | Loopback by default; SSH tunnel recommended; Setup warns on a non-loopback address |
 | Another local process on the daemon's port | Low | Bearer token, loopback `Host` check, and an identity proof in `/hello` (API.md) |
 | Checkpoint converter fetched at runtime | Low | Downloaded from a pinned `transformers` commit and checked by SHA-256 before it runs |

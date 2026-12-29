@@ -88,6 +88,7 @@ class FakeEngine(BaseEngine):
         self._canvas_side = canvas_side
         self._capabilities = list(capabilities)
         self.encode_gate: "threading.Event | None" = None
+        self.encode_started = threading.Event()
         self.encode_error: "BaseException | None" = None
         self.prompt_error: "BaseException | None" = None
         self.encoded_ids = []
@@ -105,6 +106,7 @@ class FakeEngine(BaseEngine):
                           models_loaded=["pcs"])
 
     def encode_image(self, image: ImageData, progress=None) -> EncodedImage:
+        self.encode_started.set()
         if self.encode_gate is not None:
             self.encode_gate.wait(10.0)
         if self.encode_error is not None:
@@ -412,11 +414,13 @@ def test_hello_reports_the_engine_and_the_limits(client):
 
 
 def test_an_incompatible_client_api_major_is_rejected(client):
-    status, body = client.json("GET", "/hello", headers={"X-Sam3-Api": "2.0"})
+    # /hello and /shutdown are exempt (a plug-in of another major must still
+    # identify and retire an old daemon); every other endpoint checks.
+    status, body = client.json("GET", "/status", headers={"X-Sam3-Api": "2.0"})
     assert status == 400
     assert body["error"]["code"] == ErrorCode.VERSION_MISMATCH
     # A matching major with a different minor is fine: minors are additive.
-    assert client.json("GET", "/hello", headers={"X-Sam3-Api": "1.7"})[0] == 200
+    assert client.json("GET", "/status", headers={"X-Sam3-Api": "1.7"})[0] == 200
 
 
 def test_hello_carries_a_source_build_hash(client):
@@ -785,6 +789,7 @@ def test_deleting_an_image_cancels_queued_jobs_and_frees_the_cache(serve):
     client = Client(serve(engine))
     try:
         _, accepted, _ = client.upload(32, 24)
+        assert engine.encode_started.wait(10.0)     # running, so not one of the queued
         _, job = _prompt_text(client, accepted["image_id"])
         status, body = client.json("DELETE", "/images/%s" % accepted["image_id"])
         assert status == 200
@@ -1704,7 +1709,7 @@ def _expected_proof(token, nonce):
 def test_hello_proves_it_holds_the_token(client):
     """A stale runtime.json names a port that anything may hold by now; only
     the process that minted the token can answer a fresh nonce with it."""
-    assert API_VERSION == "1.1"
+    assert API_VERSION == "1.2"
     for _ in range(2):
         nonce = secrets.token_urlsafe(24)
         status, body = client.json("GET", "/hello", headers={"X-Sam3-Nonce": nonce})

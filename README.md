@@ -77,8 +77,8 @@ segments the active layer alone.
 
 **Scriptable**
 
-Four procedures under `<Image>/Filters/AI Segmentation`, callable from Script-Fu, other
-plug-ins, and `gimp -i -b`:
+Four procedures, callable from Script-Fu, other plug-ins, and `gimp -i -b`. The window and
+Setup are also in the menu, under *Filters ▸ AI Segmentation*:
 
 ```
 plug-in-sam3-segment            the window above
@@ -194,14 +194,14 @@ and decode round trip, the test suite, and the tools for iterating against a rea
 | | Notes |
 |---|---|
 | GIMP 3.0.4 or newer | 3.0.0 shipped with broken Python plug-ins on Windows. |
-| Windows 10/11 with an NVIDIA GPU | The primary target. Tested on GIMP 3.2 from the Microsoft Store with an RTX 2080 Ti (11 GB). Whether both engines fit in 8 GB has not been measured. |
+| Windows 10/11 with an NVIDIA GPU | The primary target. Needs NVIDIA driver 580 or newer. Tested on GIMP 3.2 from the Microsoft Store with an RTX 2080 Ti (11 GB). Whether both engines fit in 8 GB has not been measured. |
 | CPU only, any OS | Setup installs PyTorch's CPU wheels. Expect minutes per prompt; the window says so. Not yet tested. |
-| AMD with ROCm, Linux only | Setup installs PyTorch's ROCm 6.4 wheels when it finds `/dev/kfd` plus a ROCm runtime. Not yet tested. |
-| Apple Silicon | Setup installs PyTorch from PyPI, which runs on the GPU through MPS. Not yet tested. |
+| AMD with ROCm, Linux only | Setup installs PyTorch's ROCm 7.1 wheels when it finds `/dev/kfd` plus a ROCm runtime. Not yet tested. |
+| Apple Silicon | Setup installs PyTorch from PyPI, which runs on the GPU through MPS. Needs macOS 14 or newer. Not yet tested. |
 | Intel Mac | Not supported. PyTorch stopped publishing macOS x86_64 wheels at 2.2, and Setup says so before it starts. |
 | Linux GIMP | The daemon, the canvas and both windows run and are tested on Linux; the plug-in has not yet been run inside GIMP there. |
 | Remote GPU | Run the daemon on the GPU machine and reach it through an SSH tunnel, then enter the tunnel's address and the daemon's token under *Setup ▸ Advanced*. The link itself is plain HTTP, and Setup warns about an address that is not loopback. See [docs/INSTALL.md](docs/INSTALL.md#a-daemon-on-another-machine). |
-| Disk | About 8 GB: 3.6 GB of weights plus a torch virtualenv. |
+| Disk | About 8 GB: 3.4 GB of weights plus a torch virtualenv of 3 to 4.5 GB. |
 | Python | Not needed. `uv` provisions a pinned interpreter under `%LOCALAPPDATA%\sam3-gimp\venv`, or point Setup at an environment you already have — anything from 3.10 up, no upper limit. |
 
 ## Licensing

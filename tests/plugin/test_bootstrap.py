@@ -174,7 +174,58 @@ def pinned_fake_uv(monkeypatch):
 
 
 #: Stands in for the pinned transformers converter.
-FAKE_CONVERTER = b"# convert_sam3_to_hf.py stand-in\nimport sys\nprint('converted', sys.argv[1:])\n"
+FAKE_CONVERTER = b"""# convert_sam3_video_to_hf.py stand-in
+import json, sys
+from types import SimpleNamespace
+
+
+def load_original_state_dict(path):
+    with open(path) as fh:
+        return json.load(fh)
+
+
+class Sam3VideoModel:
+    def load_state_dict(self, state, strict=True):
+        self.state = state
+        wanted = ["sam3_model.a", "sam2_predictor.model.b"]
+        return SimpleNamespace(missing_keys=[k for k in wanted if k not in state])
+
+    def save_pretrained(self, path, save_original_format=True):
+        prefix = "tracker_model." if save_original_format else ""
+        print("saved", json.dumps([prefix + "tracker_model.b", sorted(self.state.items())]))
+
+
+def main():
+    model = Sam3VideoModel()
+    model.load_state_dict(load_original_state_dict(sys.argv[2]), strict=False)
+    model.save_pretrained(sys.argv[4])
+    print("converted", sys.argv[1:])
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def safetensors(*names):
+    """The bytes of a safetensors file holding empty tensors of these names."""
+    header = json.dumps({n: {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]}
+                         for n in names}).encode()
+    return len(header).to_bytes(8, "little") + header
+
+
+def make_checkpoint(folder, *names):
+    """A complete checkpoint folder whose weights have these names."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ("config.json", "processor_config.json", "tokenizer.json"):
+        (folder / name).write_text("{}")
+    (folder / "model.safetensors").write_bytes(safetensors(*names))
+    return folder
+
+
+#: Tensor names of a whole checkpoint, and of one converted without the tracker.
+WHOLE = ("detector_model.vision_encoder.w", "tracker_neck.w", "tracker_model.mask_decoder.w")
+DETECTOR_ONLY = ("vision_encoder.w", "detr_decoder.w")
 
 
 @pytest.fixture
@@ -341,10 +392,10 @@ class TestAcceleratorDetection:
         assert bs.torch_extra_for("rocm") == "rocm"
 
     def test_index_urls_match_pyproject_comments(self):
-        assert bs.torch_index_url("cuda") == "https://download.pytorch.org/whl/cu128"
+        assert bs.torch_index_url("cuda") == "https://download.pytorch.org/whl/cu130"
         assert bs.torch_index_url("cpu") == "https://download.pytorch.org/whl/cpu"
         assert bs.torch_index_url("mps") is None
-        assert bs.torch_index_url("rocm") == "https://download.pytorch.org/whl/rocm6.4"
+        assert bs.torch_index_url("rocm") == "https://download.pytorch.org/whl/rocm7.1"
 
     def test_every_accelerator_kind_is_an_extra_in_pyproject(self):
         """The Advanced combo offers ACCELERATOR_KINDS; each must resolve to a
@@ -423,9 +474,9 @@ class TestRocmDetection:
             accelerator=bs.Accelerator("rocm", "test"), platform_name="Linux", machine="x86_64",
         )
         assert plan.extra == "rocm"
-        assert plan.index_url == "https://download.pytorch.org/whl/rocm6.4"
+        assert plan.index_url == "https://download.pytorch.org/whl/rocm7.1"
         torch = plan.step("torch").argv
-        assert torch[torch.index("--index-url") + 1] == "https://download.pytorch.org/whl/rocm6.4"
+        assert torch[torch.index("--index-url") + 1] == "https://download.pytorch.org/whl/rocm7.1"
         assert "--extra-index-url" not in torch and "--index-strategy" not in torch
         assert any(a.endswith("[runtime]") for a in plan.step("sam3gimpd").argv)
 
@@ -456,7 +507,7 @@ class TestPlatformBlockers:
 
 
 class TestDriverWarning:
-    """cu128 wheels need a 2023-or-newer driver; say so before the 3 GB download."""
+    """cu130 wheels need driver 580 or newer; say so before the 3 GB download."""
 
     def test_driver_version_is_read_from_nvidia_smi(self):
         runner = FakeRunner({"nvidia-smi": (0, ["576.02"])})
@@ -476,8 +527,8 @@ class TestDriverWarning:
         assert ok and detail["driver_version"] == "456.71"
 
     @pytest.mark.parametrize("platform,driver,warns", [
-        ("windows", "456.71", True), ("windows", "528.33", False), ("windows", "576.02", False),
-        ("linux", "470.199", True), ("linux", "525.60", False), ("linux", "550.54.14", False),
+        ("windows", "456.71", True), ("windows", "580.88", False), ("windows", "591.44", False),
+        ("linux", "470.199", True), ("linux", "580.65.06", False), ("linux", "590.48.01", False),
     ])
     def test_old_drivers_warn(self, platform, driver, warns):
         accel = bs.Accelerator("cuda", "t", {"driver_version": driver, "platform": platform})
@@ -630,6 +681,8 @@ class TestPaths:
         ckpt = tmp_path / "ckpt"
         ckpt.mkdir()
         (ckpt / "config.json").write_text("{}")
+        (ckpt / "processor_config.json").write_text("{}")
+        (ckpt / "tokenizer.json").write_text("{}")
         (ckpt / "model.safetensors").write_bytes(b"")
         bs.save_state(bs.InstallState(fingerprint="x"))
         bs.set_local_weights(str(ckpt))
@@ -734,7 +787,7 @@ def _daemon_args(argv):
 class TestCommandConstruction:
     def test_venv_command_pins_python_and_allows_download(self):
         argv = bs.uv_venv_command("/t/uv", "/b/venv", "3.11")
-        assert argv == ["/t/uv", "venv", "--clear", "--python", "3.11",
+        assert argv == ["/t/uv", "venv", "--no-config", "--clear", "--python", "3.11",
                         "--python-preference", "managed", "/b/venv"]
 
     def test_venv_command_replaces_a_broken_venv(self):
@@ -747,10 +800,10 @@ class TestCommandConstruction:
         argv = bs.torch_install_command("/t/uv", "/b/venv/bin/python",
                                         index_url=bs.torch_index_url("cuda"))
         assert argv == [
-            "/t/uv", "pip", "install", "--python", "/b/venv/bin/python",
-            "--index-url", "https://download.pytorch.org/whl/cu128",
+            "/t/uv", "pip", "install", "--python", "/b/venv/bin/python", "--no-config",
+            "--index-url", "https://download.pytorch.org/whl/cu130",
             "--reinstall-package", "torch", "--reinstall-package", "torchvision",
-            "torch==2.9.0", "torchvision==0.24.0",
+            "torch==2.13.0", "torchvision==0.28.0",
         ]
 
     @pytest.mark.parametrize("extra", ["cuda", "rocm", "cpu", "mps"])
@@ -799,7 +852,7 @@ class TestCommandConstruction:
     def test_install_command_is_the_runtime_extra_from_a_path(self):
         argv = bs.uv_install_command("/t/uv", "/b/venv/bin/python", source="/src/daemon")
         assert argv == ["/t/uv", "pip", "install", "--python", "/b/venv/bin/python",
-                        "/src/daemon[runtime]"]
+                        "--no-config", "/src/daemon[runtime]"]
 
     def test_install_command_defaults_to_the_bundled_daemon_path(self):
         """Never a bare requirement name -- ``sam3d`` on PyPI is someone else's
@@ -898,8 +951,8 @@ class TestInstallPlan:
     def test_plan_uses_the_detected_accelerator(self, sam3_home):
         plan = bs.build_install_plan(accelerator=bs.Accelerator("cuda", "rtx"), env={})
         assert plan.extra == "cuda"
-        assert plan.index_url == "https://download.pytorch.org/whl/cu128"
-        assert "https://download.pytorch.org/whl/cu128" in plan.step("torch").argv
+        assert plan.index_url == "https://download.pytorch.org/whl/cu130"
+        assert "https://download.pytorch.org/whl/cu130" in plan.step("torch").argv
         assert bs.daemon_source() + "[runtime]" in plan.step("sam3gimpd").argv
 
     def test_plan_points_every_command_at_our_base_dir(self, sam3_home):
@@ -1025,24 +1078,24 @@ class TestResumability:
         outcome = bs.Installer(cuda, runner=runner2, downloader=FakeDownloader({})).run()
         assert outcome.ok and outcome.completed == ["torch", "verify"]
         torch = runner2.argvs[0]
-        assert torch[torch.index("--index-url") + 1] == "https://download.pytorch.org/whl/cu128"
-        # 2.9.0+cpu satisfies torch==2.9.0: without this uv would keep it.
+        assert torch[torch.index("--index-url") + 1] == "https://download.pytorch.org/whl/cu130"
+        # 2.13.0+cpu satisfies torch==2.13.0: without this uv would keep it.
         assert torch[torch.index("--reinstall-package") + 1] == "torch"
         assert bs.installed_torch_extra() == "cuda"
 
-    def test_a_venv_from_before_the_torch_record_is_recognised(self, sam3_home):
-        """A venv built when torch came in with the daemon's own extra has no
-        torch record; its journal says which extra it was, and that is kept
-        rather than re-downloading 2.5 GB."""
+    def test_a_venv_from_before_the_torch_record_gets_the_new_torch(self, sam3_home):
+        """Its torch came in with an older daemon, so it is not today's pin,
+        whatever its journal says about the accelerator."""
         self._touch(bs.uv_binary(), bs.venv_python(), bs.sam3d_executable())
         bs.save_state(bs.InstallState(fingerprint="an-old-plan", extra="cpu",
                                       completed=["uv", "venv", "sam3gimpd", "verify"]))
         plan = self._plan()
-        assert bs.installed_torch_extra() == "cpu"
+        assert bs.installed_torch_extra() is None
         runner = MakesFilesRunner()
         outcome = bs.Installer(plan, runner=runner, downloader=FakeDownloader({})).run()
-        assert outcome.ok and "torch" in outcome.skipped
-        assert bs._read_json(bs.torch_marker_file())["extra"] == "cpu"
+        assert outcome.ok and "torch" in outcome.completed
+        assert "torch==2.13.0" in runner.argvs[0]
+        assert bs.installed_torch_extra() == "cpu"
 
     def test_a_pin_bump_reinstalls_torch(self, sam3_home, monkeypatch):
         self._touch(bs.venv_python())
@@ -1113,7 +1166,7 @@ class TestInstaller:
         assert outcome.completed == ["uv", "venv", "torch", "sam3gimpd", "verify"]
         assert runner.argvs[0] == bs.uv_venv_command(bs.uv_binary(), bs.venv_root(), "3.11")
         assert runner.argvs[1] == bs.torch_install_command(
-            bs.uv_binary(), bs.venv_python(), index_url="https://download.pytorch.org/whl/cu128")
+            bs.uv_binary(), bs.venv_python(), index_url="https://download.pytorch.org/whl/cu130")
         assert runner.argvs[2] == bs.uv_install_command(bs.uv_binary(), bs.venv_python())
         assert runner.argvs[3] == bs.verify_command(bs.venv_python())
         assert outcome.verify == {"sam3d_version": "0.1.0", "torch": "2.9.0"}
@@ -1539,6 +1592,8 @@ class TestLocalWeights:
         d = tmp_path / "sam3"
         d.mkdir()
         (d / "config.json").write_text("{}")
+        (d / "processor_config.json").write_text("{}")
+        (d / "tokenizer.json").write_text("{}")
         (d / "model.safetensors").write_bytes(b"\x00" * 16)
         return d
 
@@ -1559,10 +1614,21 @@ class TestLocalWeights:
         r = bs.inspect_local_weights(str(d))
         assert not r["ok"] and "config.json" in r["message"]
 
+    def test_weights_without_the_processor_files_are_explained(self, tmp_path):
+        d = tmp_path / "partial"
+        d.mkdir()
+        (d / "config.json").write_text("{}")
+        (d / "model.safetensors").write_bytes(b"\x00")
+        r = bs.inspect_local_weights(str(d))
+        assert not r["ok"]
+        assert "processor_config.json" in r["message"] and "tokenizer.json" in r["message"]
+
     def test_config_without_weights_is_explained(self, tmp_path):
         d = tmp_path / "half2"
         d.mkdir()
         (d / "config.json").write_text("{}")
+        (d / "processor_config.json").write_text("{}")
+        (d / "tokenizer.json").write_text("{}")
         r = bs.inspect_local_weights(str(d))
         assert not r["ok"] and "weight file" in r["message"]
 
@@ -1600,6 +1666,8 @@ class TestLocalWeights:
 
         (revision / "model.safetensors").write_bytes(b"")
         (revision / "config.json").write_text("{}")
+        (revision / "processor_config.json").write_text("{}")
+        (revision / "tokenizer.json").write_text("{}")
         assert bs.weights_present()
 
 
@@ -2574,6 +2642,8 @@ class TestOriginalCheckpointConversion:
     def test_a_real_hf_folder_is_still_accepted(self, tmp_path):
         (tmp_path / "model.safetensors").write_bytes(b"")
         (tmp_path / "config.json").write_text("{}")
+        (tmp_path / "processor_config.json").write_text("{}")
+        (tmp_path / "tokenizer.json").write_text("{}")
         assert bs.inspect_local_weights(str(tmp_path))["ok"]
 
     def test_conversion_command_shape(self):
@@ -2600,8 +2670,9 @@ class TestOriginalCheckpointConversion:
             opener=pinned_converter)
         assert not result["ok"]
         assert "exit 3" in result["message"] and "it broke" in result["message"]
-        # What ran is exactly the verified source, from stdin.
-        assert runner.converted == [FAKE_CONVERTER.decode("utf-8")]
+        # What ran is the verified source and this plug-in's fixes, from stdin.
+        assert runner.converted == [bs.conversion_program(FAKE_CONVERTER.decode("utf-8"))]
+        assert runner.converted[0].replace(bs.CONVERT_FIXES, "") == FAKE_CONVERTER.decode("utf-8")
 
     def test_an_old_torch_is_refused_before_anything_runs(self, sam3_home, tmp_path, pinned_converter):
         """The converter's torch.load has no weights_only; before torch 2.6
@@ -2746,8 +2817,103 @@ class TestInstallButtonIsReachable:
                 assert bs.interpreter_problems(probe)
 
 
+class TestConverterFixes:
+    """The lines added to the converter, run for real around a stand-in that
+    has the names and signatures the real script has."""
+
+    @staticmethod
+    def _run(tmp_path, tensors):
+        pt = tmp_path / "sam3.pt"
+        pt.write_text(json.dumps(tensors))
+        argv = bs.convert_checkpoint_command(sys.executable, str(pt), str(tmp_path / "out"))
+        return bs.CommandRunner().run(
+            argv, input_text=bs.conversion_program(FAKE_CONVERTER.decode("utf-8")))
+
+    def test_the_published_tensor_names_are_mapped(self, tmp_path):
+        """The published sam3.pt says detector. and tracker.; the script knows
+        neither, and fills nothing."""
+        result = self._run(tmp_path, {"detector.a": 1, "tracker.b": 2})
+        assert result.ok, result.text
+        saved = json.loads(result.text.split("saved ", 1)[1].splitlines()[0])
+        assert saved[1] == [["sam2_predictor.model.b", 2], ["sam3_model.a", 1]]
+
+    def test_the_tracker_is_saved_under_a_plain_prefix(self, tmp_path):
+        """transformers' default doubles it, and the tracker then loads
+        random weights."""
+        result = self._run(tmp_path, {"sam3_model.a": 1, "sam2_predictor.model.b": 2})
+        assert '["tracker_model.b"' in result.text, result.text
+
+    @pytest.mark.parametrize("tensors, says", [
+        ({"tracker.b": 2}, "lacks 1 of the weights SAM 3 needs, such as sam3_model.a"),
+        ({"some.other": 1}, "not an original SAM 3 checkpoint"),
+    ])
+    def test_missing_weights_stop_the_conversion(self, tmp_path, tensors, says):
+        result = self._run(tmp_path, tensors)
+        assert not result.ok and says in result.text
+        assert "saved" not in result.text
+
+
+class TestCheckpointWithoutTheTracker:
+    """A folder converted by an earlier version answers text prompts, but
+    clicks and boxes would get random masks."""
+
+    def test_it_is_not_accepted(self, tmp_path):
+        report = bs.inspect_local_weights(str(make_checkpoint(tmp_path / "old", *DETECTOR_ONLY)))
+        assert not report["ok"]
+        assert "clicks and boxes" in report["message"] and "again" in report["message"]
+        assert bs.inspect_local_weights(str(make_checkpoint(tmp_path / "new", *WHOLE)))["ok"]
+
+    def test_a_doubled_tracker_prefix_is_as_bad(self, tmp_path):
+        folder = make_checkpoint(tmp_path, WHOLE[0], "tracker_model.tracker_model.mask_decoder.w")
+        assert not bs.inspect_local_weights(str(folder))["ok"]
+
+    def test_a_checkpoint_in_several_files_is_judged_by_its_index(self, tmp_path):
+        folder = make_checkpoint(tmp_path)
+        (folder / "model.safetensors").rename(folder / "model-00001-of-00002.safetensors")
+        index = folder / "model.safetensors.index.json"
+        for names, ok in ((WHOLE, True), (DETECTOR_ONLY, False)):
+            index.write_text(json.dumps({"weight_map": {n: "x.safetensors" for n in names}}))
+            assert bs.inspect_local_weights(str(folder))["ok"] is ok
+
+    @pytest.mark.parametrize("body", [b"", b"\xff" * 64, b"\x04\0\0\0\0\0\0\0[1]{"])
+    def test_an_unreadable_header_is_left_to_the_daemon(self, tmp_path, body):
+        folder = make_checkpoint(tmp_path)
+        (folder / "model.safetensors").write_bytes(body)
+        assert bs.inspect_local_weights(str(folder))["ok"]
+
+    def test_a_recorded_one_does_not_count_as_weights(self, sam3_home, tmp_path):
+        """The daemon loads the recorded folder first, so a good download
+        beside it does not count until that record is gone."""
+        old = make_checkpoint(tmp_path / "old", *DETECTOR_ONLY)
+        bs._atomic_write_json(bs.weights_config_file(), {"local_path": str(old)})
+        make_checkpoint(Path(bs.models_dir()) / "sam3", *WHOLE)
+        assert bs.weights_location() is None
+        report = bs.inspect_environment(accelerator=bs.Accelerator("cpu", "t"))
+        assert not report.weights_present and report.weights_source is None
+
+        step = bs.build_weights_plan("/py").step("weights")
+        assert not step.is_satisfied()
+        step.after()
+        assert bs.weights_location() == os.path.join(bs.models_dir(), "sam3")
+
+    def test_a_download_keeps_a_good_recorded_folder(self, sam3_home, tmp_path):
+        good = make_checkpoint(tmp_path / "good", *WHOLE)
+        bs.set_local_weights(str(good))
+        bs.build_weights_plan("/py").step("weights").after()
+        assert bs.local_weights_path() == str(good)
+
+    def test_its_pt_is_converted_again(self, sam3_home, tmp_path, pinned_converter):
+        """The files beside the .pt do not make conversion unnecessary."""
+        folder = make_checkpoint(tmp_path, *DETECTOR_ONLY)
+        (folder / "sam3.pt").write_bytes(b"")
+        runner = ConversionRunner()
+        bs.convert_original_checkpoint(str(folder / "sam3.pt"), python=fake_python(tmp_path),
+                                       runner=runner, opener=pinned_converter)
+        assert len(runner.converted) == 1
+
+
 class TestConverterIsFetched:
-    """``convert_sam3_to_hf.py`` is in no released transformers.
+    """``convert_sam3_video_to_hf.py`` is in no released transformers.
 
     The release process strips conversion scripts -- the file is absent even
     from the ``v5.16.1`` tag's tree -- so no installed wheel contains it and it
@@ -2760,7 +2926,8 @@ class TestConverterIsFetched:
         Convert ran as them, and was then cached for good."""
         assert bs.CONVERT_SCRIPT_URL == (
             "https://raw.githubusercontent.com/huggingface/transformers/%s/"
-            "src/transformers/models/sam3/convert_sam3_to_hf.py" % bs.CONVERT_SCRIPT_COMMIT)
+            "src/transformers/models/sam3_video/convert_sam3_video_to_hf.py"
+            % bs.CONVERT_SCRIPT_COMMIT)
         assert len(bs.CONVERT_SCRIPT_COMMIT) == 40 and int(bs.CONVERT_SCRIPT_COMMIT, 16) >= 0
         assert "/main/" not in bs.CONVERT_SCRIPT_URL
         assert len(bs.CONVERT_SCRIPT_SHA256) == 64 and int(bs.CONVERT_SCRIPT_SHA256, 16) >= 0
@@ -2807,9 +2974,8 @@ class TestConverterFetchIsVerified:
     """Nothing reaches ``python -`` unless its SHA-256 is the pinned one."""
 
     def test_a_substituted_script_is_never_run(self, sam3_home, tmp_path, monkeypatch):
-        """The reviewer's proof of concept: raw.githubusercontent.com serving a
-        changed file.  It ran as the user and was cached; now it is refused
-        and nothing is cached."""
+        """raw.githubusercontent.com serving a changed file: it is refused, and
+        nothing is cached."""
         payload = (b"import os\nopen(%r, 'w').write('pwned')\n" % str(tmp_path / "PWNED")
                    + b"#" * 2000 + b"\n")
         pt = tmp_path / "sam3.pt"
@@ -2916,14 +3082,15 @@ class TestConverterRunsFromStdin:
 
     def test_source_is_returned_not_a_path(self, sam3_home, pinned_converter):
         result = bs.convert_script_source(opener=pinned_converter)
-        assert result["ok"] and result["source"].startswith("# convert_sam3_to_hf.py")
+        assert result["ok"] and result["source"].startswith("# convert_sam3_video_to_hf.py")
 
     def test_a_deleted_cache_does_not_break_a_run(self, sam3_home, pinned_converter):
         """The exact hazard: the file is gone by the time python starts."""
         source = bs.convert_script_source(opener=pinned_converter)["source"]
         os.remove(bs.convert_script_cache())
+        source = source.replace("    main()", "    print(sys.argv)")
         result = bs.CommandRunner().run([sys.executable, "-", "a"], input_text=source)
-        assert result.returncode == 0 and "converted ['a']" in result.text
+        assert result.returncode == 0 and "['-', 'a']" in result.text
 
 
 class TestWeightsPresenceIsNotJustADirectory:
@@ -2959,7 +3126,8 @@ class TestWeightsPresenceIsNotJustADirectory:
 
     def test_a_real_checkpoint_counts(self, sam3_home, tmp_path, monkeypatch):
         self._hub(tmp_path, monkeypatch,
-                  {"model.safetensors": "", "config.json": "{}"})
+                  {"model.safetensors": "", "config.json": "{}",
+                   "processor_config.json": "{}", "tokenizer.json": "{}"})
         assert bs.weights_present()
 
     def test_any_revision_counts(self, sam3_home, tmp_path, monkeypatch):
@@ -2969,6 +3137,8 @@ class TestWeightsPresenceIsNotJustADirectory:
         (base / "new").mkdir(parents=True)
         (base / "new" / "model.safetensors").write_bytes(b"")
         (base / "new" / "config.json").write_text("{}")
+        (base / "new" / "processor_config.json").write_text("{}")
+        (base / "new" / "tokenizer.json").write_text("{}")
         monkeypatch.setenv("HF_HOME", str(tmp_path))
         assert bs.weights_present()
 
@@ -2977,6 +3147,8 @@ class TestWeightsPresenceIsNotJustADirectory:
         folder.mkdir()
         (folder / "model.safetensors").write_bytes(b"")
         (folder / "config.json").write_text("{}")
+        (folder / "processor_config.json").write_text("{}")
+        (folder / "tokenizer.json").write_text("{}")
         bs.set_local_weights(str(folder))
         assert bs.weights_present()
 

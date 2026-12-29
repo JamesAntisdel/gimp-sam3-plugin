@@ -92,6 +92,7 @@ __all__ = [
     "apply_threshold",
     "mask_area",
     "fill_holes",
+    "clean_name",
     "instance_name",
     "unique_name",
     "apply_result",
@@ -554,6 +555,10 @@ class AppliedResult:
     #: instance ids rejected by ``PostOps.min_area``
     dropped: List[int] = field(default_factory=list)
     selection_changed: bool = False
+    #: How many instances the Apply wrote into the image: those merged into
+    #: the selection or the one layer mask, else one per channel, layer or
+    #: path created.  0 when nothing was.
+    written: int = 0
     #: Something the user should know about how the result was combined,
     #: e.g. that Intersect met an empty selection and was treated as Replace.
     note: str = ""
@@ -587,16 +592,22 @@ def threshold_table(threshold: int = 128, softness: int = 32) -> bytes:
       linear ramp.  The mask therefore stays *soft* going into GEGL's scaler,
       which is what keeps upsampled edges from stair-stepping (API.md 9 step 4),
       while still honouring the user's threshold exactly at the midpoint.
+
+    The ramp narrows near either end so it never runs past 0 or 255: a mask
+    value of 0 always maps to 0 and 255 to 255.  Unclamped, threshold 10 at
+    softness 32 lifted the zero padding of every bbox to 48 (a box-shaped
+    haze got selected) and threshold 255 half-selected the object itself.
     """
     t = max(1, min(255, int(threshold)))
     s = max(0, int(softness))
     out = bytearray(256)
-    if s == 0:
+    half = min(s / 2.0, float(t), float(255 - t))
+    if half <= 0:
         for i in range(t, 256):
             out[i] = 255
         return bytes(out)
-    lo = t - s / 2.0
-    hi = t + s / 2.0
+    lo = t - half
+    hi = t + half
     span = hi - lo
     for i in range(256):
         if i <= lo:
@@ -703,6 +714,37 @@ def fill_holes(data: bytes, width: int, height: int, threshold: int = 128) -> by
 # --------------------------------------------------------------------------- #
 # naming
 # --------------------------------------------------------------------------- #
+#: Longest name text an Apply hands GIMP, before a " (0.93)" or " #2" suffix.
+NAME_MAX = 100
+
+
+def clean_name(text: Any, limit: int = NAME_MAX) -> str:
+    """``text`` made fit to be a GIMP item name.  Every name an Apply builds
+    from a daemon label or the user's prompt goes through here.
+
+    * A lone surrogate cannot be encoded as UTF-8, and PyGObject raises
+      ``UnicodeEncodeError`` on the ``gchar *`` before GIMP sees the call;
+      it becomes U+FFFD.
+    * Newlines, tabs and other control characters -- a multi-line prompt
+      typed into a script -- become spaces, and runs of whitespace collapse
+      to one, so a name is always a single line.
+    * Longer than ``limit`` characters, it is cut and ends in an ellipsis.
+    """
+    out = []
+    for ch in str(text or ""):
+        code = ord(ch)
+        if 0xD800 <= code <= 0xDFFF:
+            out.append("\ufffd")
+        elif code < 0x20 or 0x7F <= code <= 0x9F or code in (0x2028, 0x2029):
+            out.append(" ")
+        else:
+            out.append(ch)
+    name = " ".join("".join(out).split())
+    if len(name) > limit:
+        name = name[:max(1, limit - 1)].rstrip() + "\u2026"
+    return name
+
+
 def instance_name(
     inst: Instance,
     fallback: str = "",
@@ -713,15 +755,14 @@ def instance_name(
     PCS instances carry the prompt text as their label.  PVS instances have an
     empty label (API.md section 8.2), so ``fallback`` -- normally the prompt
     text, otherwise ``"selection"`` -- is used.  Two candidates that come out
-    with the same name are told apart by :func:`unique_name`.
+    with the same name are told apart by :func:`unique_name`.  The text is
+    passed through :func:`clean_name`.
     """
-    label = (inst.label or "").strip()
+    label = clean_name(inst.label)
     if not label:
-        label = (fallback or "").strip() or "selection"
-    name = "%s (%.2f)" % (label, max(0.0, min(1.0, float(inst.score))))
-    if prefix:
-        name = prefix + name
-    return name
+        label = clean_name(fallback) or "selection"
+    return "%s (%.2f)" % (clean_name((prefix or "") + label),
+                          max(0.0, min(1.0, float(inst.score))))
 
 
 def unique_name(name: str, taken: Iterable[str]) -> str:
@@ -990,7 +1031,8 @@ def _selection_select(image, op: str, item) -> None:
     G = _gimp()
     select_item = getattr(image, "select_item", None)
     if callable(select_item):
-        select_item(_channel_op(op), item)
+        if select_item(_channel_op(op), item) is False:
+            raise OutputError("GIMP refused to select %r" % (_name_of(item),))
         return
     if op == SelectionOp.REPLACE:
         G.Selection.load(item)
@@ -1296,6 +1338,35 @@ def _intersection(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]
     return (x0, y0, x1 - x0, y1 - y0)
 
 
+#: Rows of an overlapping instance are merged and written about this many
+#: bytes at a time (:func:`_write_merged`).
+_BAND_BYTES = 4 * 1024 * 1024
+
+
+def _write_merged(channel, payload: bytes, rect: Tuple[int, int, int, int],
+                  written: Sequence[Tuple[int, int, int, int]]) -> None:
+    """Write ``payload`` into ``rect``, maxed with what is already written.
+
+    In row bands of about :data:`_BAND_BYTES`.  :func:`_max_bytes` peaks
+    near ten times its input, so merging a whole overlap at once cost
+    hundreds of megabytes on a large photo -- gigabytes for two full-frame
+    instances at 20k x 20k.  Band by band, the merge never holds more than a
+    few bands, and the channel ends up byte-for-byte the same.
+    """
+    px, py, cw, ch = rect
+    rows = max(1, _BAND_BYTES // max(1, cw))
+    if rows >= ch or not any(_intersection(rect, done) for done in written):
+        _write_gray(channel, cw, ch, _merge_with_written(channel, payload, rect, written),
+                    px, py)
+        return
+    for y0 in range(0, ch, rows):
+        h = min(rows, ch - y0)
+        band = payload[y0 * cw:(y0 + h) * cw]
+        band_rect = (px, py + y0, cw, h)
+        _write_gray(channel, cw, h, _merge_with_written(channel, band, band_rect, written),
+                    px, py + y0)
+
+
 def _merge_with_written(channel, payload: bytes, rect: Tuple[int, int, int, int],
                         written: Sequence[Tuple[int, int, int, int]]) -> bytes:
     """``payload`` for ``rect``, maxed with what the channel already holds.
@@ -1357,8 +1428,7 @@ def _union_channel(image, result: MaskResult, instances: Sequence[Instance],
                 continue
             payload, px, py, cw, ch = placed
             rect = (px, py, cw, ch)
-            payload = _merge_with_written(channel, payload, rect, written)
-            _write_gray(channel, cw, ch, payload, px, py)
+            _write_merged(channel, payload, rect, written)
             written.append(rect)
     return channel
 
@@ -1476,14 +1546,17 @@ def _mode_selection(image, result, instances, options, scratch, applied) -> None
             applied.note = "there was no selection to subtract from, so everything else is selected"
 
     if not instances:
-        # Nothing survived filtering.  REPLACE means "clear" and subtracting
-        # nothing from everything is everything; any other op against an
-        # empty operand leaves the user's selection as it was.
-        if op == SelectionOp.REPLACE:
-            G.Selection.none(image)
+        # Nothing survived filtering.  Replace with nothing and intersect
+        # with nothing are both nothing, and subtracting nothing from
+        # everything is everything; adding nothing, or subtracting it from a
+        # real selection, leaves the user's selection as it was.
+        if op in (SelectionOp.REPLACE, SelectionOp.INTERSECT):
+            if not _selection_is_empty(image):
+                G.Selection.none(image)
+                applied.selection_changed = True
         elif everything:
             G.Selection.all(image)
-        applied.selection_changed = True
+            applied.selection_changed = True
         return
 
     result_channel = _union_channel(image, result, instances, post, scratch)
@@ -1508,6 +1581,7 @@ def _mode_selection(image, result, instances, options, scratch, applied) -> None
     applied.selection_changed = True
     applied.names = [instance_name(i, result.prompt_text, options.name_prefix)
                      for i in instances]
+    applied.written = len(instances)
 
 
 def _mode_channels(image, result, instances, options, scratch, applied) -> None:
@@ -1535,6 +1609,7 @@ def _mode_channels(image, result, instances, options, scratch, applied) -> None:
         _set_visible(channel, False)
         applied.channels.append(channel)
         applied.names.append(name)
+        applied.written = len(applied.channels)
 
     if post.has_selection_ops:
         for inst in _each_instance_selected(image, result, instances, post, scratch):
@@ -1592,7 +1667,7 @@ def _item_position(image, item) -> int:
     return 0
 
 
-def _mask_from_selection(layer) -> None:
+def _mask_from_selection(image, layer, scratch: Optional[_Scratch] = None) -> None:
     """Add a layer mask taken from the current selection.
 
     ``AddMaskType.SELECTION`` is what handles layer offsets for us: the mask is
@@ -1600,20 +1675,57 @@ def _mask_from_selection(layer) -> None:
     into it.  Doing this by hand with buffer writes would mean reimplementing
     that translation, and getting it wrong on any layer not at (0, 0).
 
-    The new mask is made before a mask the layer already has is discarded,
-    so a failure to make one leaves the old mask where it was.
+    A mask the layer already has -- the user's own, or the one a layer
+    copy brings along (``gimp_layer_copy`` duplicates it) -- is folded into
+    the new one, so every pixel the user masked out stays hidden.  It is
+    intersected with the selection rather than applied to the layer, because
+    GIMP refuses to apply the mask of a group or of a layer with locked
+    pixels.  A mask that is switched off hides nothing and is only replaced.
+
+    ``scratch`` is given when ``layer`` is the user's own: a failed Apply then
+    puts the old mask back (:func:`_roll_back`).  The new mask is made before
+    the old one goes, so a failure to make one leaves the layer untouched.
     """
     G = _gimp()
+    existing = layer.get_mask()
+    active = existing is not None and bool(layer.get_apply_mask())
+    if active:
+        with _undo_frozen(image):
+            _selection_select(image, SelectionOp.INTERSECT, existing)
     mask = layer.create_mask(G.AddMaskType.SELECTION)
     if mask is None:
         raise OutputError("could not create a layer mask for %r" % (layer,))
-    existing = None
-    get_mask = getattr(layer, "get_mask", None)
-    if callable(get_mask):
-        existing = get_mask()
-    if existing is not None:
+    if scratch is not None:
+        old = None
+        if existing is not None:
+            old = (_read_gray(existing, layer.get_width(), layer.get_height()),
+                   active, layer.get_edit_mask())
+        scratch.created.append(("mask", (layer, old)))
+    # The PDB reports a refusal by returning False, not by raising.
+    if existing is not None and not layer.remove_mask(G.MaskApplyMode.DISCARD):
+        raise OutputError("GIMP refused to replace the layer mask of %r" % (_name_of(layer),))
+    if not layer.add_mask(mask):
+        raise OutputError("GIMP refused to add a layer mask to %r" % (_name_of(layer),))
+
+
+def _put_back_mask(layer, old: Optional[Tuple[bytes, bool, bool]]) -> None:
+    """Undo :func:`_mask_from_selection` on the user's own layer.
+
+    ``old`` is ``(bytes, switched on, being edited)`` of the mask the layer
+    had, or ``None``.  GIMP does not take a removed mask back, so its contents
+    go into a new one.
+    """
+    G = _gimp()
+    if layer.get_mask() is not None:
         layer.remove_mask(G.MaskApplyMode.DISCARD)
+    if old is None:
+        return
+    data, active, editing = old
+    mask = layer.create_mask(G.AddMaskType.WHITE)
+    _write_gray(mask, layer.get_width(), layer.get_height(), data)
     layer.add_mask(mask)
+    layer.set_apply_mask(active)
+    layer.set_edit_mask(editing)
 
 
 def _mode_layer_masks(image, result, instances, options, scratch, applied) -> None:
@@ -1625,19 +1737,19 @@ def _mode_layer_masks(image, result, instances, options, scratch, applied) -> No
     _selection_from_instances(image, result, instances, post, scratch)
     label = _union_label(instances, result)
     name = unique_name(
-        "%s%s" % (options.name_prefix, label),
+        clean_name("%s%s" % (options.name_prefix, label)),
         [_name_of(l) for l in _all_layers(image)],
     )
     parent = layer.get_parent() if hasattr(layer, "get_parent") else None
     if options.duplicate_layer:
         target = _duplicate_for_mask(image, layer, name, scratch, parent=parent)
-        _mask_from_selection(target)
+        _mask_from_selection(image, target)
     else:
         target = layer
-        _mask_from_selection(target)
-        scratch.created.append(("mask", target))
+        _mask_from_selection(image, target, scratch)
     applied.layers.append(target)
     applied.names.append(name)
+    applied.written = len(instances)
 
 
 def _mode_layer_groups(image, result, instances, options, scratch, applied) -> None:
@@ -1645,7 +1757,7 @@ def _mode_layer_groups(image, result, instances, options, scratch, applied) -> N
     G = _gimp()
     layer = _require_layer(image, options)
     post = options.post
-    group_name = options.group_name or ("%s%s" % (
+    group_name = clean_name(options.group_name) or clean_name("%s%s" % (
         options.name_prefix, _union_label(instances, result)))
     group = _new_group(G, image, group_name)
     parent = layer.get_parent() if hasattr(layer, "get_parent") else None
@@ -1659,9 +1771,10 @@ def _mode_layer_groups(image, result, instances, options, scratch, applied) -> N
         )
         dup = _duplicate_for_mask(image, layer, name, scratch, parent=group,
                                   position=len(applied.layers))
-        _mask_from_selection(dup)
+        _mask_from_selection(image, dup)
         applied.layers.append(dup)
         applied.names.append(name)
+    applied.written = len(applied.layers)
     if not applied.layers:
         try:
             image.remove_layer(group)
@@ -1687,10 +1800,10 @@ def _new_group(G, image, name: str):
 
 def _union_label(instances: Sequence[Instance], result: MaskResult) -> str:
     """A name for a group or a union: the prompt, else the shared label."""
-    text = (result.prompt_text or "").strip()
+    text = clean_name(result.prompt_text)
     if text:
         return text
-    labels = {(i.label or "").strip() for i in instances}
+    labels = {clean_name(i.label) for i in instances}
     labels.discard("")
     if len(labels) == 1:
         return labels.pop()
@@ -1873,6 +1986,7 @@ def _mode_paths(image, result, instances, options, scratch, applied) -> None:
         scratch.created.append(("path", path))
         applied.paths.append(path)
         applied.names.append(name)
+    applied.written = len(applied.paths)
 
 
 def _contours_for(contours: Any, inst: Instance, index: int) -> List[Any]:
@@ -2094,7 +2208,6 @@ def _roll_back(image, scratch: _Scratch, applied: AppliedResult) -> None:
         scratch.put_back_selection()
     except Exception:  # noqa: BLE001
         pass
-    G = _gimp()
     for kind, item in reversed(scratch.created):
         try:
             if kind == "layer":
@@ -2104,12 +2217,13 @@ def _roll_back(image, scratch: _Scratch, applied: AppliedResult) -> None:
             elif kind == "path":
                 _remove_path(image, item)
             elif kind == "mask":
-                item.remove_mask(G.MaskApplyMode.DISCARD)
+                _put_back_mask(*item)
         except Exception:  # noqa: BLE001
             pass
     scratch.created = []
     applied.channels, applied.layers, applied.paths, applied.names = [], [], [], []
     applied.group = None
+    applied.written = 0
 
 
 def _gi_class(G, name: str):

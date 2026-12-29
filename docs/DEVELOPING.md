@@ -121,7 +121,7 @@ $ AUTH="Authorization: Bearer $TOKEN"
 $ URL=http://127.0.0.1:$PORT
 
 $ curl -s -H "$AUTH" $URL/hello
-{"api_version":"1.0","sam3d_version":"0.1.1","engine_mode":"stub","device":"stub",
+{"api_version":"1.2","sam3d_version":"0.1.1","engine_mode":"stub","device":"stub",
  "dtype":"float32","capabilities":["pcs","pvs"],"torch_available":false, ...}
 
 # Upload raw RGB: exactly W*H*3 bytes, no header, no container (API.md §7).

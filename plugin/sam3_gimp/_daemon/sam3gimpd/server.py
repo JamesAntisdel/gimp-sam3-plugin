@@ -83,6 +83,7 @@ from .types import (
     Size,
     StatusResponse,
     TextPrompt,
+    identity_proof,
     is_valid_nonce,
     nonce_proof,
     pack_result,
@@ -96,6 +97,8 @@ __all__ = [
     "host_header_is_loopback",
     "parse_text_prompt",
     "parse_point_prompt",
+    "bound_text_prompt",
+    "bound_point_prompt",
     "DEFAULT_IDLE_TTL",
     "DEFAULT_CACHE_SIZE",
     "MAX_CONNECTIONS",
@@ -141,15 +144,35 @@ REQUEST_IO_TIMEOUT_S = 15.0
 #: A request body the handler did not need is read and discarded, up to this
 #: size, so the connection stays usable; anything larger closes it instead.
 DRAIN_LIMIT_BYTES = 64 * 1024
+#: ...and it must all arrive within this long in total, or the connection is
+#: closed instead: a fresh per-read timeout would let a peer trickling a byte
+#: at a time hold the connection for as long as it liked.
+DRAIN_DEADLINE_S = 5.0
+#: A response body goes out in pieces of at most this size, each with its own
+#: :data:`REQUEST_IO_TIMEOUT_S` -- one ``sendall`` would have that budget for
+#: the whole body, however large.
+RESPONSE_CHUNK_BYTES = 1 << 20
 #: How long ``/hello`` and ``/status`` wait for a fresh engine description
 #: before answering from the last one.
 ENGINE_INFO_WAIT_S = 0.25
 #: Smallest box side a point prompt may carry: the PVS engine rejects anything
 #: under a pixel as degenerate, and that belongs in a 400, not a failed job.
 MIN_PROMPT_BOX_SIDE = 1.0
+#: How far outside its image a prompt point may lie and still be taken (it is
+#: clamped onto the edge): rounding slack for a client scaling original-image
+#: coordinates down, never more (``API.md`` §5).
+PROMPT_POINT_MARGIN = 1.0
+#: Paths that answer whatever ``X-Sam3-Api`` major a client sends, so that a
+#: plug-in of another major can still identify an old daemon and retire it.
+#: Both still require the bearer token.
+_VERSION_EXEMPT_PATHS = ("/hello", "/shutdown")
 
-_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,%d}$" % Limits.MAX_REQUEST_ID_CHARS)
+# fullmatch, not match with "$": "$" also matches before a trailing newline,
+# and the id is echoed into a response header.
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,%d}" % Limits.MAX_REQUEST_ID_CHARS)
 _PORT_RE = re.compile(r"^[0-9]{1,5}$")
+#: C0 controls and DEL, escaped before anything a peer sent reaches the log.
+_LOG_ESCAPES = {c: "\\x%02x" % c for c in list(range(0x20)) + [0x7f]}
 
 
 # --------------------------------------------------------------------------- #
@@ -174,6 +197,9 @@ def pid_alive(pid: Optional[int]) -> bool:
         return False
     except PermissionError:
         return True
+    except (OverflowError, ValueError):
+        # Too large for a pid_t: no process can have it.
+        return False
     except OSError:
         return True
     return True
@@ -185,7 +211,10 @@ def _pid_alive_windows(pid: int) -> bool:
     It succeeds for a process that has already exited as long as anything
     still holds a handle to it -- the launcher's own ``Popen`` object does --
     so the exit code must also still read ``STILL_ACTIVE``.  (A process that
-    exits *with* 259 reads as alive; nothing of ours does.)
+    exits *with* 259 reads as alive; nothing of ours does.)  When it fails,
+    only ``ERROR_INVALID_PARAMETER`` means "no such process"; anything else --
+    ``ERROR_ACCESS_DENIED`` for an elevated or another user's parent -- is a
+    process that exists but is not ours to open (``API.md`` §3.3).
     """
     try:
         import ctypes  # noqa: PLC0415
@@ -193,7 +222,8 @@ def _pid_alive_windows(pid: int) -> bool:
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
-        kernel32 = ctypes.WinDLL("kernel32")
+        ERROR_INVALID_PARAMETER = 87
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
         kernel32.OpenProcess.restype = wintypes.HANDLE
         kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE,
@@ -203,7 +233,7 @@ def _pid_alive_windows(pid: int) -> bool:
         kernel32.CloseHandle.restype = wintypes.BOOL
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
-            return False
+            return ctypes.get_last_error() != ERROR_INVALID_PARAMETER
         try:
             code = wintypes.DWORD()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
@@ -604,6 +634,10 @@ class Sam3dServer:
         self.host = host
         self.requested_port = int(port)
         self.token = token or secrets.token_urlsafe(32)
+        #: Key of ``/hello``'s ``identity_proof``.  Independent of the token,
+        #: written only to ``runtime.json``, and never sent, logged or read
+        #: from a request: unlike the token, no client ever hands it over.
+        self.proof_key = secrets.token_urlsafe(32)
         self.parent_pid = int(parent_pid) if parent_pid else None
         self.idle_ttl = float(idle_ttl)
         self.write_runtime = bool(write_runtime)
@@ -619,7 +653,9 @@ class Sam3dServer:
         self.cache = cache if cache is not None else SessionCache(
             capacity=cache_size, release=self._release_session)
         self.started_at = time.time()
-        self.last_request_at = self.started_at
+        #: ``time.monotonic()`` of the last authenticated request.  Not the
+        #: wall clock: a suspend/resume or a clock step must not read as idle.
+        self.last_request_at = time.monotonic()
         self.last_error: Optional[Dict[str, Any]] = None
         self.exit_reason: Optional[str] = None
 
@@ -757,37 +793,45 @@ class Sam3dServer:
         if not first:
             self._closed.wait(self.CLOSE_WAIT_S)
             return
-        if not self.jobs.stop(timeout=2.0):
-            running = self.jobs.running_job()
-            LOG.warning("job %s is still running at shutdown; not waiting for it",
-                        running.job_id if running is not None else "?")
-        httpd, self._httpd = self._httpd, None
-        if httpd is not None:
-            for step in (httpd.shutdown, httpd.server_close):
-                try:
-                    step()
-                except Exception:  # noqa: BLE001
-                    pass
-        # Hand the instance back *now*, before anything that can stall.
-        # Freeing the GPU cache and closing a torch engine has hung on Windows
-        # for minutes at exit; with this after them, the process sat holding
-        # the lock with no runtime.json, every fresh spawn exited with
-        # "another instance holds the lock", and the plug-in stalled.  Nothing
-        # is served any more at this point, so nothing can race us.
-        self._remove_runtime()
-        if self.lock is not None:
-            self.lock.release()
+        # Whatever fails on the way, the lock is released and _closed is set,
+        # so a failed teardown cannot hold the lock until the hard-exit
+        # watchdog and turn every fresh spawn away.
         try:
-            self.cache.clear()
-        except Exception:  # noqa: BLE001
-            LOG.debug("cache clear failed during shutdown", exc_info=True)
-        closer = getattr(self.engine, "close", None)
-        if callable(closer):
+            if not self.jobs.stop(timeout=2.0):
+                running = self.jobs.running_job()
+                LOG.warning("job %s is still running at shutdown; not waiting for it",
+                            running.job_id if running is not None else "?")
+            httpd, self._httpd = self._httpd, None
+            if httpd is not None:
+                for step in (httpd.shutdown, httpd.server_close):
+                    try:
+                        step()
+                    except Exception:  # noqa: BLE001
+                        pass
+            # Hand the instance back *now*, before anything that can stall.
+            # Freeing the GPU cache and closing a torch engine has hung on
+            # Windows for minutes at exit; with this after them, the process
+            # sat holding the lock with no runtime.json, every fresh spawn
+            # exited with "another instance holds the lock", and the plug-in
+            # stalled.  Nothing is served any more at this point, so nothing
+            # can race us.
+            self._remove_runtime()
+        finally:
             try:
-                closer()
-            except Exception:  # noqa: BLE001
-                LOG.debug("engine close failed", exc_info=True)
-        self._closed.set()
+                if self.lock is not None:
+                    self.lock.release()
+                try:
+                    self.cache.clear()
+                except Exception:  # noqa: BLE001
+                    LOG.debug("cache clear failed during shutdown", exc_info=True)
+                closer = getattr(self.engine, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:  # noqa: BLE001
+                        LOG.debug("engine close failed", exc_info=True)
+            finally:
+                self._closed.set()
 
     #: Seconds after a shutdown request before the process is ended by force.
     HARD_EXIT_AFTER_S = 15.0
@@ -818,6 +862,18 @@ class Sam3dServer:
         t.start()
         return t
 
+    @property
+    def bound_host(self) -> str:
+        """The literal address the socket is bound to.
+
+        Not the ``--host`` text: ``localhost`` binds 127.0.0.1 only, and a
+        client that dialled the name could resolve ``::1`` first -- a port
+        another local user may hold.
+        """
+        if self._httpd is None:
+            return self.host
+        return str(self._httpd.server_address[0])
+
     # -- runtime.json ------------------------------------------------------- #
     def runtime_info(self) -> RuntimeInfo:
         return RuntimeInfo(
@@ -827,8 +883,9 @@ class Sam3dServer:
             version=self.version,
             started_at=self.started_at,
             api_version=API_VERSION,
-            host=self.host,
+            host=self.bound_host,
             log_path=self.log_path,
+            proof_key=self.proof_key,
         )
 
     def _write_runtime(self) -> None:
@@ -850,10 +907,15 @@ class Sam3dServer:
             return
         self._runtime_written = False
         data = paths.read_json(self.runtime_file)
-        if isinstance(data, dict) and int(data.get("pid", -1)) not in (os.getpid(), -1):
-            LOG.info("leaving %s alone: owned by pid %s", self.runtime_file,
-                     data.get("pid"))
-            return
+        if isinstance(data, dict) and "pid" in data:
+            try:
+                owner = int(data["pid"])
+            except (TypeError, ValueError, OverflowError):
+                owner = None             # not a pid we can read: not ours either
+            if owner != os.getpid():
+                LOG.info("leaving %s alone: owned by pid %r", self.runtime_file,
+                         data.get("pid"))
+                return
         paths.remove_quiet(self.runtime_file)
 
     # -- self-supervision --------------------------------------------------- #
@@ -862,27 +924,33 @@ class Sam3dServer:
 
         Cheap on purpose: one ``kill(pid, 0)`` and one clock read per second.
         There is no supervisor to restart us (``DESIGN.md`` §4) -- exiting is
-        the whole strategy, and the next plug-in invocation respawns.
+        the whole strategy, and the next plug-in invocation respawns.  So the
+        thread must not die either: an exception in one tick is logged and
+        the next tick runs as usual.
         """
         while not self._closed.is_set():
             time.sleep(MONITOR_TICK_S)
             if self.shutting_down:
                 return
-            if self.parent_pid and not pid_alive(self.parent_pid):
-                LOG.info("parent pid %d is gone; exiting", self.parent_pid)
-                self.request_shutdown(grace_ms=0, reason="parent-exited")
-                return
-            if self.idle_ttl and self.idle_ttl > 0:
-                counts = self.jobs.counts()
-                busy = counts["queued"] or counts["running"]
-                idle = time.time() - self.last_request_at
-                if not busy and idle >= self.idle_ttl:
-                    LOG.info("idle for %.0f s (ttl %.0f s); exiting", idle, self.idle_ttl)
-                    self.request_shutdown(grace_ms=0, reason="idle-timeout")
+            try:
+                if self.parent_pid and not pid_alive(self.parent_pid):
+                    LOG.info("parent pid %d is gone; exiting", self.parent_pid)
+                    self.request_shutdown(grace_ms=0, reason="parent-exited")
                     return
+                if self.idle_ttl and self.idle_ttl > 0:
+                    counts = self.jobs.counts()
+                    busy = counts["queued"] or counts["running"]
+                    idle = time.monotonic() - self.last_request_at
+                    if not busy and idle >= self.idle_ttl:
+                        LOG.info("idle for %.0f s (ttl %.0f s); exiting", idle,
+                                 self.idle_ttl)
+                        self.request_shutdown(grace_ms=0, reason="idle-timeout")
+                        return
+            except Exception:  # noqa: BLE001 -- the only supervisor there is
+                LOG.exception("self-supervision check failed; carrying on")
 
     def touch(self) -> None:
-        self.last_request_at = time.time()
+        self.last_request_at = time.monotonic()
 
     def _on_job_finished(self, job: Job) -> None:
         if job.error is not None:
@@ -1036,12 +1104,16 @@ class Sam3dServer:
               info: Optional[EngineInfo] = None) -> HelloResponse:
         """``GET /hello``.  ``nonce`` is the request's ``X-Sam3-Nonce``, if any.
 
-        A well-formed nonce is answered with ``nonce_proof`` (``API.md`` §2): a
-        MAC under the token, which only this process can compute, so a client
-        can tell this daemon from anything else that has since taken the port
-        a stale ``runtime.json`` names.  A malformed one is ignored.
+        A well-formed nonce is answered with two MACs (``API.md`` §2).
+        ``identity_proof`` is keyed by :attr:`proof_key`, which lives only in
+        ``runtime.json``, so a client can tell this daemon from anything else
+        that has since taken the port a stale ``runtime.json`` names.
+        ``nonce_proof`` is keyed by the token the client sends in this very
+        request, so it proves only that the token arrived; it is kept for
+        remote and older clients.  A malformed nonce is ignored.
         """
         info = info if info is not None else self.engine_info(fresh=True)
+        answer = is_valid_nonce(nonce)
         return HelloResponse(
             api_version=API_VERSION,
             sam3d_version=self.version,
@@ -1059,7 +1131,8 @@ class Sam3dServer:
             # without a version bump (see sam3gimpd.build_hash).
             extra={"build": self.build},
             limits=self.limits_dict(),
-            nonce_proof=nonce_proof(self.token, nonce) if is_valid_nonce(nonce) else None,
+            nonce_proof=nonce_proof(self.token, nonce) if answer else None,
+            identity_proof=identity_proof(self.proof_key, nonce) if answer else None,
         )
 
     def status(self) -> StatusResponse:
@@ -1084,7 +1157,7 @@ class Sam3dServer:
             jobs_total=counts["total"],
             cache_limit=self.cache.capacity,
             idle_ttl_s=self.idle_ttl,
-            idle_seconds=time.time() - self.last_request_at,
+            idle_seconds=time.monotonic() - self.last_request_at,
             parent_pid=self.parent_pid,
             models_loaded=list(info.models_loaded),
             last_error=self.last_error,
@@ -1238,8 +1311,20 @@ class Sam3dServer:
                            image_id=image_id, engine=engine_kind,
                            state=job.state, superseded_job_ids=superseded)
 
+    def _prompt_image(self, image_id: str) -> Size:
+        """The size of the cached image a prompt names: its coordinates are
+        uploaded-image pixels of exactly this image (``API.md`` §5).  The id
+        hashes the dimensions, so any entry under it has this size."""
+        session = self.cache.peek(image_id)
+        if session is None:
+            raise ApiError(ErrorCode.IMAGE_NOT_FOUND,
+                           "no cached image with that id; re-upload it",
+                           {"image_id": image_id})
+        return session.image
+
     def submit_text(self, image_id: str, prompt: TextPrompt) -> JobAccepted:
         self._require_capability("pcs")
+        prompt = bound_text_prompt(prompt, self._prompt_image(image_id))
         ignored = [] if "exemplar_boxes" in self.capabilities() or not prompt.boxes \
             else ["boxes"]
         meta: Dict[str, Any] = {
@@ -1256,6 +1341,7 @@ class Sam3dServer:
 
     def submit_points(self, image_id: str, prompt: PointPrompt) -> JobAccepted:
         self._require_capability("pvs")
+        prompt = bound_point_prompt(prompt, self._prompt_image(image_id))
         meta: Dict[str, Any] = {
             "kind": PromptKind.POINTS,
             "points": [p.to_dict() for p in prompt.points],
@@ -1365,7 +1451,7 @@ class Sam3dServer:
 # --------------------------------------------------------------------------- #
 def _require_request_id(body: Dict[str, Any]) -> str:
     value = body.get("request_id")
-    if not isinstance(value, str) or not _REQUEST_ID_RE.match(value):
+    if not isinstance(value, str) or not _REQUEST_ID_RE.fullmatch(value):
         raise ApiError(ErrorCode.BAD_REQUEST,
                        "request_id must be 1-64 chars of [A-Za-z0-9._:-]",
                        {"field": "request_id"})
@@ -1499,6 +1585,65 @@ def parse_point_prompt(body: Dict[str, Any]) -> PointPrompt:
                        multimask=bool(multimask), max_instances=max_instances)
 
 
+def _clip_box(values: List[float], image: Size, field: str,
+              min_side: float = 0.0) -> List[float]:
+    """A validated box clipped to its image; one that misses it is a 400."""
+    width, height = float(image.width), float(image.height)
+    x0, y0, x1, y1 = values
+    if x1 <= 0.0 or y1 <= 0.0 or x0 >= width or y0 >= height:
+        raise ApiError(ErrorCode.BAD_REQUEST,
+                       "%s does not overlap the %dx%d image" % (field, image.width,
+                                                               image.height),
+                       {"field": field, "got": values, "image": image.to_dict()})
+    clipped = [max(0.0, x0), max(0.0, y0), min(width, x1), min(height, y1)]
+    if clipped[2] - clipped[0] < min_side or clipped[3] - clipped[1] < min_side:
+        raise ApiError(ErrorCode.BAD_REQUEST,
+                       "%s must be at least %g px on each side within the image"
+                       % (field, min_side),
+                       {"field": field, "got": values, "min_side": min_side,
+                        "image": image.to_dict()})
+    return clipped
+
+
+def _clamp_point(point: Point, image: Size) -> Point:
+    """A point on its image, give or take :data:`PROMPT_POINT_MARGIN`, clamped
+    onto it; anything further out is a 400."""
+    width, height = float(image.width), float(image.height)
+    margin = PROMPT_POINT_MARGIN
+    if not (-margin <= point.x <= width + margin and -margin <= point.y <= height + margin):
+        raise ApiError(ErrorCode.BAD_REQUEST,
+                       "points must lie on the %dx%d image" % (image.width, image.height),
+                       {"field": "points", "got": [point.x, point.y],
+                        "image": image.to_dict()})
+    return Point(min(max(point.x, 0.0), width), min(max(point.y, 0.0), height),
+                 point.label)
+
+
+def bound_point_prompt(prompt: PointPrompt, image: Size) -> PointPrompt:
+    """Keep a parsed point prompt on the image it refers to (``API.md`` §5).
+
+    :func:`parse_point_prompt` checks only that numbers are finite, and
+    ``1e39`` is finite as a double but infinite in float32 -- as is anything
+    past 65504 in float16.  Bounded to the image, no coordinate the model sees
+    is ever larger than the image itself.
+    """
+    box = (_clip_box(prompt.box, image, "box", min_side=MIN_PROMPT_BOX_SIDE)
+           if prompt.box is not None else None)
+    return PointPrompt(request_id=prompt.request_id,
+                       points=[_clamp_point(p, image) for p in prompt.points],
+                       box=box, multimask=prompt.multimask,
+                       max_instances=prompt.max_instances)
+
+
+def bound_text_prompt(prompt: TextPrompt, image: Size) -> TextPrompt:
+    """Exemplar boxes clipped to the image, as :func:`bound_point_prompt`."""
+    boxes = [{"box": _clip_box(entry["box"], image, "boxes"), "label": entry["label"]}
+             for entry in prompt.boxes]
+    return TextPrompt(request_id=prompt.request_id, text=prompt.text,
+                      score_threshold=prompt.score_threshold,
+                      max_instances=prompt.max_instances, boxes=boxes)
+
+
 # --------------------------------------------------------------------------- #
 # the request handler
 # --------------------------------------------------------------------------- #
@@ -1538,6 +1683,7 @@ class Sam3dHandler(BaseHTTPRequestHandler):
         super().setup()
         self._served = 0
         self._body_read = True
+        self._refused = False
         # A response goes out as two writes, head then body.  With Nagle's
         # algorithm on, the second waits for the peer to ACK the first, and a
         # keep-alive peer delays that ACK: 40 ms added to every request on a
@@ -1585,10 +1731,38 @@ class Sam3dHandler(BaseHTTPRequestHandler):
         return ok
 
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
-        LOG.debug("%s %s", self.address_string(), fmt % args)
+        # The request line is the peer's text: no control character of it may
+        # reach the log, where it could pass for a line of our own.
+        LOG.debug("%s %s", self.address_string(), (fmt % args).translate(_LOG_ESCAPES))
 
     def log_error(self, fmt: str, *args: Any) -> None:
-        LOG.debug("%s %s", self.address_string(), fmt % args)
+        LOG.debug("%s %s", self.address_string(), (fmt % args).translate(_LOG_ESCAPES))
+
+    def send_error(self, code: int, message: Optional[str] = None,
+                   explain: Optional[str] = None) -> None:
+        """The HTTP layer's own refusals, as every other error: the JSON envelope.
+
+        ``BaseHTTPRequestHandler`` calls this for what never reaches
+        :meth:`_dispatch` -- a malformed request line (400), an oversized
+        header (431), a request line too long (414), an unknown HTTP version
+        (505) or a method with no handler (501) -- and its own version sends
+        an HTML page without the ``X-Sam3-*`` headers (``API.md`` §1, §4).
+        The status is kept; the connection is closed.
+        """
+        status = int(code)
+        self.log_error("code %d, message %s", status, message)
+        error = ApiError(ErrorCode.METHOD_NOT_ALLOWED if status == 501
+                         else ErrorCode.BAD_REQUEST,
+                         (message or self.responses.get(status, ("error",))[0])[:200],
+                         {"status": status}, status=status)
+        self.close_connection = True
+        self._body_read = True        # whatever follows is never read
+        if self.command is None:
+            # The request line was not understood, so neither was a version:
+            # the stdlib would answer as HTTP/0.9, with no status line and no
+            # headers at all.
+            self.request_version = self.protocol_version
+        self._send_error_envelope(error)
 
     def do_GET(self) -> None:  # noqa: N802
         self._dispatch("GET")
@@ -1618,13 +1792,15 @@ class Sam3dHandler(BaseHTTPRequestHandler):
         path = unquote(split.path or "/")
         self._query = parse_qs(split.query or "")
         self._body_read = False
+        self._refused = False
         try:
             self._check_host()
             self._check_auth()
             # Only an authenticated request is activity.  A stranger knocking
             # on the port must not keep the daemon -- and its VRAM -- alive.
             app.touch()
-            self._check_api_version()
+            if path not in _VERSION_EXEMPT_PATHS:
+                self._check_api_version()
             allowed = self._route_methods(path)
             if allowed is None:
                 raise ApiError(ErrorCode.NOT_FOUND, "no such endpoint", {"path": path})
@@ -1644,10 +1820,13 @@ class Sam3dHandler(BaseHTTPRequestHandler):
                 # never a traceback, and never last_error.  The connection is
                 # closed too -- a real client has the token, and one that does
                 # not must not keep a connection slot alive with keep-alive.
-                LOG.debug("refused %s %s from %s: %s", method, path[:100],
+                # The path is the peer's text, unquoted: %r, so an encoded
+                # newline cannot start a forged line in the log.
+                LOG.debug("refused %s %r from %s: %s", method, path[:100],
                           self.client_address[0] if self.client_address else "?",
                           exc.code)
                 self.close_connection = True
+                self._refused = True
             if exc.code == ErrorCode.METHOD_NOT_ALLOWED:
                 extra["Allow"] = ", ".join(exc.detail.get("allow", []))
             self._send_error_envelope(exc, extra)
@@ -1655,7 +1834,7 @@ class Sam3dHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         except Exception as exc:  # noqa: BLE001
             trace_id = secrets.token_hex(6)
-            LOG.exception("unhandled error [trace %s] on %s %s", trace_id, method, path)
+            LOG.exception("unhandled error [trace %s] on %s %r", trace_id, method, path)
             app.last_error = {"code": ErrorCode.INTERNAL_ERROR, "message": str(exc),
                               "detail": {"trace_id": trace_id}, "at": time.time()}
             self._send_error_envelope(ApiError(ErrorCode.INTERNAL_ERROR,
@@ -1765,7 +1944,15 @@ class Sam3dHandler(BaseHTTPRequestHandler):
         chunks = []
         remaining = length
         while remaining > 0:
-            chunk = self.rfile.read(min(remaining, 1 << 20))
+            try:
+                chunk = self.rfile.read(min(remaining, 1 << 20))
+            except socket.timeout:
+                # The client stopped sending its own body: its mistake, not
+                # an internal error, and nothing for /status's last_error.
+                self.close_connection = True
+                raise ApiError(ErrorCode.BAD_REQUEST,
+                               "request body stalled: %d of %d bytes in %.0f s"
+                               % (length - remaining, length, REQUEST_IO_TIMEOUT_S))
             if not chunk:
                 break
             chunks.append(chunk)
@@ -1800,6 +1987,10 @@ class Sam3dHandler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError) as exc:
             raise ApiError(ErrorCode.INVALID_JSON, "body is not valid JSON",
                            {"reason": str(exc)[:200]})
+        except RecursionError:
+            # "[[[[..." a few thousand deep fits well inside the size limit.
+            raise ApiError(ErrorCode.INVALID_JSON, "body is nested too deeply",
+                           {"reason": "nesting exceeds the parser's recursion limit"})
         if not isinstance(body, dict):
             raise ApiError(ErrorCode.INVALID_JSON, "body must be a JSON object",
                            {"got": type(body).__name__})
@@ -1810,13 +2001,21 @@ class Sam3dHandler(BaseHTTPRequestHandler):
 
         On a keep-alive connection a body nobody read would be parsed as the
         next request line.  A small one is read and discarded -- a ``GET`` or
-        ``DELETE`` that sent one still gets a usable connection -- and
-        anything else (large, chunked, malformed, or rejected before it was
-        read) closes the connection after this response.
+        ``DELETE`` that sent one still gets a usable connection -- within
+        :data:`DRAIN_DEADLINE_S` in all, and anything else (large, chunked,
+        malformed, slow, or rejected before it was read) closes the
+        connection after this response.
+
+        A refused stranger's body (401/403) is never drained, so strangers
+        trickling body bytes cannot hold connection slots.  Any other small
+        body is drained even when the connection is closing: closing a socket
+        with unread bytes sends a reset, which can cost the peer the response.
         """
         if self._body_read:
             return
         self._body_read = True
+        if self._refused:
+            return
         if self.headers.get("Transfer-Encoding"):
             self.close_connection = True
             return
@@ -1833,15 +2032,27 @@ class Sam3dHandler(BaseHTTPRequestHandler):
         if length < 0 or length > DRAIN_LIMIT_BYTES:
             self.close_connection = True
             return
+        deadline = time.monotonic() + DRAIN_DEADLINE_S
+        remaining = length
         try:
-            remaining = length
             while remaining > 0:
-                chunk = self.rfile.read(remaining)
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.connection.settimeout(min(left, REQUEST_IO_TIMEOUT_S))
+                # read1: at most one read from the socket, so every wait is
+                # bounded by what is left of the deadline.
+                chunk = self.rfile.read1(remaining)
                 if not chunk:
                     break
                 remaining -= len(chunk)
         except OSError:
             remaining = -1
+        finally:
+            try:
+                self.connection.settimeout(REQUEST_IO_TIMEOUT_S)
+            except OSError:
+                pass
         if remaining:
             self.close_connection = True
 
@@ -1858,9 +2069,22 @@ class Sam3dHandler(BaseHTTPRequestHandler):
             self.send_header(key, value)
         if self.close_connection:
             self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD" and body:
-            self.wfile.write(body)
+        try:
+            self.end_headers()
+            if self.command != "HEAD" and body:
+                # One write per piece, each with its own REQUEST_IO_TIMEOUT_S
+                # (API.md §1); a single sendall has that budget for all of it.
+                view = memoryview(body)
+                for start in range(0, len(view), RESPONSE_CHUNK_BYTES):
+                    self.wfile.write(view[start:start + RESPONSE_CHUNK_BYTES])
+        except OSError as exc:
+            # Some of this response may be on the wire already, so nothing
+            # more can be said on this connection -- least of all a second
+            # response spliced into the first one's body.  The client hung up
+            # or stopped reading: neither is an internal error.
+            self.close_connection = True
+            LOG.debug("response to %s %r abandoned: %s: %s", self.command,
+                      (getattr(self, "path", None) or "")[:100], type(exc).__name__, exc)
 
     def _send_json(self, status: int, payload: Any,
                    headers: Optional[Dict[str, str]] = None) -> None:

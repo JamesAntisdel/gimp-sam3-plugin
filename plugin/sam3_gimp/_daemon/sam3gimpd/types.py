@@ -39,8 +39,11 @@ __all__ = [
     "NONCE_PROOF_PREFIX",
     "NONCE_MIN_CHARS",
     "NONCE_MAX_CHARS",
+    "IDENTITY_PROOF_PREFIX",
+    "IDENTITY_PROOF_KEY",
     "is_valid_nonce",
     "nonce_proof",
+    "identity_proof",
     "JobState",
     "Engine",
     "PromptKind",
@@ -70,7 +73,7 @@ __all__ = [
 #: Version of the HTTP contract implemented by this package.  Clients compare
 #: the *major* component only; a minor bump is additive and backwards
 #: compatible.  1.1 added the ``/hello`` identity proof (``nonce_proof``).
-API_VERSION = "1.1"
+API_VERSION = "1.2"
 
 #: First 8 bytes of a binary result frame.
 RESULT_MAGIC = b"SAM3RES\x00"
@@ -98,23 +101,42 @@ NONCE_PROOF_PREFIX = b"sam3gimpd-hello:"
 #: A nonce is URL-safe base64 (``secrets.token_urlsafe``) of this many characters.
 NONCE_MIN_CHARS = 16
 NONCE_MAX_CHARS = 128
+#: Domain separator for :func:`identity_proof` (``API.md`` §2).
+IDENTITY_PROOF_PREFIX = b"sam3gimpd-identity:"
+#: The ``/hello`` field that carries :func:`identity_proof`.
+IDENTITY_PROOF_KEY = "identity_proof"
 
-_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{%d,%d}$" % (NONCE_MIN_CHARS, NONCE_MAX_CHARS))
+# fullmatch, not match with "$": "$" also matches before a trailing newline.
+_NONCE_RE = re.compile(r"[A-Za-z0-9_-]{%d,%d}" % (NONCE_MIN_CHARS, NONCE_MAX_CHARS))
 
 
 def is_valid_nonce(nonce: Any) -> bool:
     """Is this a well-formed ``X-Sam3-Nonce`` value?"""
-    return isinstance(nonce, str) and bool(_NONCE_RE.match(nonce))
+    return isinstance(nonce, str) and bool(_NONCE_RE.fullmatch(nonce))
 
 
 def nonce_proof(token: str, nonce: str) -> str:
     """``HMAC-SHA256(token, "sam3gimpd-hello:" + nonce)`` as lowercase hex.
 
-    Only the process that generated ``token`` can answer a fresh nonce, so a
+    Proves only that the answering process has the token -- which the client
+    sends in the very same request, so anything listening on the port can
+    compute it.  Kept for remote and older clients; a local client checks
+    :func:`identity_proof` instead (``API.md`` §2).
+    """
+    return hmac.new(token.encode("utf-8"), NONCE_PROOF_PREFIX + nonce.encode("ascii"),
+                    hashlib.sha256).hexdigest()
+
+
+def identity_proof(proof_key: str, nonce: str) -> str:
+    """``HMAC-SHA256(proof_key, "sam3gimpd-identity:" + nonce)`` as lowercase hex.
+
+    ``proof_key`` is written to ``runtime.json`` and never travels: no request
+    carries it and no response or log contains it.  Only the daemon that wrote
+    the file, and whoever can read it, can answer a fresh nonce with it, so a
     client that checks this knows it reached the daemon ``runtime.json`` names
     and not whatever else is listening on that port now (``API.md`` §2).
     """
-    return hmac.new(token.encode("utf-8"), NONCE_PROOF_PREFIX + nonce.encode("ascii"),
+    return hmac.new(proof_key.encode("utf-8"), IDENTITY_PROOF_PREFIX + nonce.encode("ascii"),
                     hashlib.sha256).hexdigest()
 
 
@@ -449,6 +471,8 @@ class RuntimeInfo:
     api_version: str = API_VERSION
     host: str = "127.0.0.1"
     log_path: Optional[str] = None
+    #: Key of :func:`identity_proof`.  Lives only in this file: never sent.
+    proof_key: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {
@@ -462,6 +486,8 @@ class RuntimeInfo:
         }
         if self.log_path is not None:
             d["log_path"] = self.log_path
+        if self.proof_key is not None:
+            d["proof_key"] = self.proof_key
         return d
 
     @classmethod
@@ -475,6 +501,7 @@ class RuntimeInfo:
             api_version=str(d.get("api_version", API_VERSION)),
             host=str(d.get("host", "127.0.0.1")),
             log_path=d.get("log_path"),
+            proof_key=d.get("proof_key"),
         )
 
     @property
@@ -509,6 +536,8 @@ class HelloResponse:
     #: :func:`nonce_proof` of the request's ``X-Sam3-Nonce``; absent without one.
     nonce_proof: Optional[str] = None
     extra: Dict[str, Any] = field(default_factory=dict)
+    #: :func:`identity_proof` of the same nonce; absent without one.
+    identity_proof: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = {
@@ -528,6 +557,8 @@ class HelloResponse:
         }
         if self.nonce_proof is not None:
             d["nonce_proof"] = self.nonce_proof
+        if self.identity_proof is not None:
+            d[IDENTITY_PROOF_KEY] = self.identity_proof
         d.update(self.extra)
         return d
 
@@ -537,6 +568,7 @@ class HelloResponse:
             "api_version", "sam3d_version", "engine_mode", "device", "dtype",
             "capabilities", "torch_available", "weights_available",
             "model_canvas", "pid", "started_at", "uptime_s", "limits", "nonce_proof",
+            IDENTITY_PROOF_KEY,
         }
         canvas = d.get("model_canvas") or {"width": 1008, "height": 1008}
         return cls(
@@ -555,6 +587,7 @@ class HelloResponse:
             limits=dict(d.get("limits", {})),
             nonce_proof=d.get("nonce_proof"),
             extra={k: v for k, v in d.items() if k not in known},
+            identity_proof=d.get(IDENTITY_PROOF_KEY),
         )
 
     @property

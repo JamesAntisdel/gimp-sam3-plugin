@@ -16,14 +16,14 @@ with [Troubleshooting](#troubleshooting) and the plug-in log described there.
 |---|---|
 | **GIMP 3.0.4 or newer** | **Not 3.0.0.** That release shipped a broken Python/GTK runtime on Windows and Python plug-ins simply do not load. Check *Help ▸ About*. |
 | Windows 10 or 11, 64-bit | |
-| An NVIDIA GPU | CUDA 12.8 wheels are installed by default. CPU-only works but is slow and is not the tested path. |
-| ~8 GB free disk | ~3.6 GB of model weights plus a torch virtualenv. |
+| An NVIDIA GPU | CUDA 13.0 wheels are installed by default; they need NVIDIA driver 580 or newer. CPU-only works but is slow and is not the tested path. |
+| ~8 GB free disk | ~3.4 GB of model weights plus a torch virtualenv of 3 to 4.5 GB. |
 | A HuggingFace account | The SAM 3 weights are **gated**; you must accept Meta's terms yourself. See [Tab 2](#tab-2--sam-3-weights). |
 | Internet | For the one-time install. Afterwards everything is local. |
 
 You do **not** need Python installed — the installer downloads its own pinned interpreter.
 But if you *already* have a working PyTorch + CUDA environment, use it instead and skip the
-3 GB download: see [2b](#2b-using-an-environment-you-already-have).
+2 GB download: see [2b](#2b-using-an-environment-you-already-have).
 
 **You do not need to clone, download or build SAM 3 itself.** There is no Meta repository to
 check out and nothing to compile. SAM 3 runs through the `transformers` library, which Setup
@@ -123,7 +123,7 @@ what it did. Useful flags:
 | `-GimpVersion 3.0` | Target a specific GIMP config directory instead of the newest one found. |
 | `-Clean` | Delete the existing `sam3_gimp` folder first instead of merging into it. |
 | `-SetupVenv` | Also build `%LOCALAPPDATA%\sam3-gimp\venv` from the console instead of in the GUI (stub-capable, no torch). |
-| `-SetupVenv -Torch` | As above, and install PyTorch and the daemon's runtime libraries (`transformers` and friends) — the ~3 GB part — with the same pins Setup uses. |
+| `-SetupVenv -Torch` | As above, and install PyTorch and the daemon's runtime libraries (`transformers` and friends) — a 2 GB download, 3 GB on disk — with the same pins Setup uses. |
 | `-Accelerator cpu` | With `-Torch`, install the CPU wheels instead of CUDA. |
 
 Nothing here needs administrator rights; every path written is user-scoped.
@@ -153,7 +153,7 @@ plug-in-loading problem, not a setup problem.
 The dialog has three tabs.
 
 > **Already have a working PyTorch + CUDA environment?** Don't press Install — it would build
-> a second one and download another ~2.5 GB of torch. Open **Use an existing Python
+> a second one and download another ~2 GB of torch. Open **Use an existing Python
 > environment** on that same tab instead; see
 > [2b](#2b-using-an-environment-you-already-have).
 
@@ -168,10 +168,11 @@ you already have). The button performs, in order:
    beside each release.
 2. **Create a virtualenv** at `%LOCALAPPDATA%\sam3-gimp\venv` with a **pinned Python 3.11**
    that `uv` downloads itself. Your system Python, if any, is not touched or used.
-3. **Install PyTorch** from PyTorch's own wheel index — the CUDA 12.8 build here, the CPU or
+3. **Install PyTorch** from PyTorch's own wheel index — the CUDA 13.0 build here, the CPU or
    ROCm build on machines without an NVIDIA card:
-   `uv pip install --python <venv python> --index-url https://download.pytorch.org/whl/cu128 torch==2.9.0 torchvision==0.24.0`.
-   This is the big step: torch and the CUDA runtime are around 3 GB.
+   `uv pip install --python <venv python> --index-url https://download.pytorch.org/whl/cu130 torch==2.13.0 torchvision==0.28.0`.
+   This is the big step: torch with the CUDA runtime is about 2 GB to download and 3 GB on
+   disk.
 4. **Install the daemon** from the plug-in folder, with the libraries it needs from PyPI
    (`transformers` and a few small ones):
    `uv pip install --python <venv python> "<plug-ins>\sam3_gimp\_daemon[runtime]"`.
@@ -200,9 +201,9 @@ SAM 3 checkpoint.** We ship no weights and cannot ship any.
    terms**. Access is usually immediate but can be queued for review.
 2. Create a **read token** at **<https://huggingface.co/settings/tokens>**.
 3. Paste it into the token box and press **Check token**. This validates the token *and*
-   your access to the gated repo **before** starting a 3.6 GB download — so a permissions
+   your access to the gated repo **before** starting a 3.4 GB download — so a permissions
    problem is a sentence of English, not a failed download an hour later.
-4. Press **Download weights (~3.6 GB)**. Files land in `%LOCALAPPDATA%\sam3-gimp\hf`
+4. Press **Download weights (~3.4 GB)**. Files land in `%LOCALAPPDATA%\sam3-gimp\hf`
    (`HF_HOME` is pinned there so the Doctor tab can show and clear it).
 
 Your token is stored by `huggingface_hub` itself; this plug-in does not keep a copy, and it
@@ -215,19 +216,26 @@ ships (and sits in the gated repo beside the converted files), but it is **not**
 Setup can convert it: pick the `.pt`, press **Convert and use**, and it writes a proper
 checkpoint into `%LOCALAPPDATA%\sam3-gimp\models\sam3-converted` and starts using it.
 
-This route needs **no HuggingFace account, no terms to accept and no 3.6 GB download** — the
+This route needs **no HuggingFace account, no terms to accept and no 3.4 GB download** — the
 converter builds the config itself and takes the tokenizer from the public
 `openai/clip-vit-base-patch32`. It does need the environment installed first, because the
-conversion runs there (it needs torch), and it needs a network connection the first time, for
-that tokenizer and for the converter itself. The converter is the `convert_sam3_to_hf.py`
-script from Hugging Face `transformers` (Apache-2.0); Setup downloads it from a pinned
-commit and checks its SHA-256 before running it.
+conversion runs there (it needs torch), about 7 GB of free memory, 3.4 GB of disk for the
+result, and a network connection the first time, for that tokenizer and for the converter
+itself. The converter is the `convert_sam3_video_to_hf.py` script from Hugging Face
+`transformers` (Apache-2.0). Setup downloads it from a pinned commit, checks its SHA-256, and
+runs it with a few lines added: they map the tensor names of the published `sam3.pt` to the
+ones the script knows, and stop the conversion if any weight is missing.
+
+If Setup says the weights *lack the part of SAM 3 that answers clicks and boxes*, the folder
+was converted by an earlier version of this plug-in, which saved only half of the model.
+Convert the `sam3.pt` again; the new files replace the old ones.
 
 **Already downloaded the weights another way?** Use the second exit at the bottom of the
 tab: point *Use this folder* at the directory containing the checkpoint. It is validated on
-the spot — it must hold at least one `.safetensors`/`.bin` file **and** a `config.json`
-(point it at the whole checkpoint folder, not at a single weight file). The daemon is then
-started with `SAM3_WEIGHTS_DIR` pointing there instead of downloading anything.
+the spot — it must hold a `.safetensors` weight file, `config.json`, `processor_config.json`
+and the tokenizer files (point it at the whole checkpoint folder, not at a single weight
+file). The daemon is then started with `SAM3_WEIGHTS_DIR` pointing there instead of
+downloading anything.
 
 ### Tab 3 — Doctor
 
@@ -264,7 +272,7 @@ On the **Install** tab, open **Use an existing Python environment**:
    (in a venv that is `...\Scripts\python.exe`; in a conda env it sits at the env root).
 2. Press **Check**. Setup runs that interpreter and reports back what it found, for example:
 
-   > **Python 3.11.9 - torch 2.9.0 on NVIDIA GeForce RTX 2080 Ti (sm_75) - sam3gimpd not installed**
+   > **Python 3.11.9 - torch 2.13.0 on NVIDIA GeForce RTX 2080 Ti (sm_75) - sam3gimpd not installed**
 
    It will also list anything that would stop it working — no torch, a CPU-only torch build,
    a Python older than 3.10 (the oldest the daemon installs into), or a missing daemon.
@@ -292,14 +300,14 @@ itself if needed) and a copy of the plug-in folder:
 
 ```
 uv venv --python 3.11 sam3-env
-uv pip install --python <sam3-env python> --index-url https://download.pytorch.org/whl/cu128 torch==2.9.0 torchvision==0.24.0
+uv pip install --python <sam3-env python> --index-url https://download.pytorch.org/whl/cu130 torch==2.13.0 torchvision==0.28.0
 uv pip install --python <sam3-env python> "<path to>/sam3_gimp/_daemon[runtime]"
 ```
 
 `<sam3-env python>` is `sam3-env\Scripts\python.exe` on Windows and `sam3-env/bin/python`
-elsewhere. Use `whl/cpu` instead of `whl/cu128` for a CPU-only machine and `whl/rocm6.4` for
+elsewhere. Use `whl/cpu` instead of `whl/cu130` for a CPU-only machine and `whl/rocm7.1` for
 AMD on Linux; on Apple Silicon leave out `--index-url`, since PyTorch's macOS wheels come
-from PyPI. Always install the daemon from the `_daemon` folder, never by name.
+from PyPI (and need macOS 14 or newer). Always install the daemon from the `_daemon` folder, never by name.
 
 ### A daemon on another machine
 
@@ -410,8 +418,8 @@ bottom of the plug-in window says what was made and where.
 |---|---|---|
 | **Selection** | Marching ants around every ticked instance, combined with your existing selection by the *Selection* combo (Replace / Add / Subtract / Intersect). | On the canvas. |
 | **Channels (one per instance)** | One saved channel per instance, named from the prompt and score (`green apple (0.93)`), hidden, at 50 % opacity. Nothing changes on the canvas. | *Windows ▸ Dockable Dialogs ▸ Channels*. Click a channel's eye to see it as an overlay; right-click ▸ *Channel to Selection* to use it. Same result as *Select ▸ Save to Channel* per object. |
-| **Layer mask** | A copy of the source layer with the union of the instances as its mask (or the layer itself, with *Duplicate layer* off). | The Layers dialog; the canvas shows the masked copy. |
-| **Layer group** | A group holding one masked copy of the source layer per instance. | The Layers dialog. |
+| **Layer mask** | A copy of the source layer with the union of the instances as its mask (or the layer itself, with *Duplicate layer* off). A mask the layer already has keeps hiding what it hid; one that is switched off is ignored. | The Layers dialog; the canvas shows the masked copy. |
+| **Layer group** | A group holding one masked copy of the source layer per instance, with an existing mask treated the same way. | The Layers dialog. |
 | **Paths (vectors)** | One vector path per instance, traced from the mask edge (marching squares, simplified, Bézier-fitted), shown on the canvas in the path colour and selected. | *Windows ▸ Dockable Dialogs ▸ Paths*. *Edit ▸ Stroke Path…* draws it; *Select ▸ From Path* makes a selection; the Paths tool edits the nodes. Thin or tiny masks may trace to nothing, and the status line says so. |
 
 There is also a scriptable, dialog-free surface for Script-Fu and batch work:
@@ -469,7 +477,7 @@ prompt returns a fragment or nothing.
 | `%APPDATA%\GIMP\<version>\plug-ins\sam3_gimp\` | The plug-in itself, including the daemon's source in `_daemon\` |
 | `%LOCALAPPDATA%\sam3-gimp\` | Everything else this project owns |
 | `%LOCALAPPDATA%\sam3-gimp\venv\` | The daemon's virtualenv: Python 3.11, torch, transformers |
-| `%LOCALAPPDATA%\sam3-gimp\hf\` | HuggingFace cache — the ~3.6 GB of weights |
+| `%LOCALAPPDATA%\sam3-gimp\hf\` | HuggingFace cache — the ~3.4 GB of weights |
 | `%LOCALAPPDATA%\sam3-gimp\tools\uv.exe` | The pinned installer binary |
 | `%LOCALAPPDATA%\sam3-gimp\logs\sam3gimpd.log` | Daemon log — **the first place to look** |
 | `%LOCALAPPDATA%\sam3-gimp\logs\install.log` | Transcript of the last install |
@@ -556,7 +564,7 @@ Python stack of every thread — send that block.
 
 ### "Frozen" right after opening the dialog, or "another instance holds the lock"
 
-The first segmentation after the daemon starts loads a 3.6 GB checkpoint and initialises CUDA —
+The first segmentation after the daemon starts loads a 3.4 GB checkpoint and initialises CUDA —
 often a minute. The dialog says **Loading model (first use after start…)** during it, and
 `sam3gimpd.log` records `loading pcs …` / `loaded pcs in N s`. The daemon stays up for 30 idle
 minutes so a working session pays this once.
@@ -599,7 +607,8 @@ it, so the log shows at which step a mask went missing. Send those lines with a 
 | File | What is in it |
 |---|---|
 | `%LOCALAPPDATA%\sam3-gimp\logs\plugin.log` | The plug-in side: every invocation, every error. **Start here.** |
-| `%LOCALAPPDATA%\sam3-gimp\logs\sam3gimpd.log` | The daemon's own stdout/stderr, including why it failed to start. |
+| `%LOCALAPPDATA%\sam3-gimp\logs\sam3gimpd.log` | The daemon's own log. |
+| `%LOCALAPPDATA%\sam3-gimp\logs\sam3gimpd.stdio.log` | The daemon's stdout/stderr, including why it failed to start. |
 | `%LOCALAPPDATA%\sam3-gimp\logs\crash.log` | The daemon's last crash, if any. |
 | `%LOCALAPPDATA%\sam3-gimp\logs\install.log` | The Setup tab's install transcript. |
 
@@ -695,9 +704,9 @@ daemon from the plug-in folder with its `[runtime]` libraries from PyPI:
 
 | Host | Where PyTorch comes from | Notes |
 |---|---|---|
-| Linux + NVIDIA | the cu128 index | Detected via `nvidia-smi` or `/proc/driver/nvidia` |
-| Linux + AMD | the rocm6.4 index | Detected via `/dev/kfd` plus `/opt/rocm` or `rocminfo`; x86_64 only. The daemon runs fp16 on ROCm (`SAM3D_DTYPE=bf16` to override on CDNA/RDNA3) |
-| Apple Silicon | PyPI | fp16 on MPS |
+| Linux + NVIDIA | the cu130 index | Detected via `nvidia-smi` or `/proc/driver/nvidia`; needs driver 580 or newer |
+| Linux + AMD | the rocm7.1 index | Detected via `/dev/kfd` plus `/opt/rocm` or `rocminfo`; x86_64 only. The daemon runs fp16 on ROCm (`SAM3D_DTYPE=bf16` to override on CDNA/RDNA3) |
+| Apple Silicon | PyPI | fp16 on MPS; macOS 14 or newer |
 | Intel Mac | nothing | PyTorch has shipped no macOS x86_64 wheels since 2.2; Setup says so and disables Install. Run the daemon on another machine ([above](#a-daemon-on-another-machine)) |
 | Anything else | the cpu index | Slow but correct |
 

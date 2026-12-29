@@ -37,8 +37,9 @@ slider filters locally, and §8.3 wants ``round(255 * sigmoid(logit))`` rather
 than a binarised mask so the threshold slider does too.
 ``post_process_instance_segmentation`` binarises at ``mask_threshold``; this
 module takes the same rows from the raw logits instead (see
-:meth:`PcsEngine._soft_mask_tensors`), and otherwise reports
-``soft_masks: false``.
+:meth:`PcsEngine._mask_renderer`), and otherwise reports
+``soft_masks: false``.  Only the rows that can reach the wire -- the best
+``max_instances`` at or above the threshold -- are upsampled to the canvas.
 
 Nothing here is imported unless a real inference is actually requested: torch,
 transformers and numpy all load inside methods.
@@ -48,12 +49,13 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..modelmgr import PCS, ModelManager, NumericalFailure, finished_probe
 from ..types import ApiError, ErrorCode, Limits, PointPrompt, Size, TextPrompt
 from .base import (
     DEFAULT_CANVAS_SIDE,
+    DEFAULT_CROP_EPSILON,
     ENGINE_LOGGER,
     BaseEngine,
     CanvasMask,
@@ -89,6 +91,10 @@ VISION_CACHE_KWARG = "vision_embeds"
 
 #: Attributes on a model output that might hold raw (soft) mask logits.
 _MASK_LOGIT_ATTRS = ("pred_masks", "mask_logits", "pred_masks_logits", "masks_logits")
+
+#: Instances upsampled to the canvas and quantised at a time.  Each costs a
+#: canvas of float32, plus its sigmoid, until it is uint8 -- 8 MB at 1008x1008.
+_MASK_CHUNK = 8
 
 
 class PcsEngine(BaseEngine):
@@ -321,6 +327,7 @@ class PcsEngine(BaseEngine):
         arr = rgb_array(encoded.pixels, encoded.image.width, encoded.image.height)
         canvas = encoded.canvas
         threshold = float(prompt.score_threshold)
+        limit = min(int(prompt.max_instances), Limits.MAX_INSTANCES)
 
         def _pixel_inputs(processor: Any, boxes: Optional[List[Any]],
                           labels: Optional[List[Any]]) -> Dict[str, Any]:
@@ -359,12 +366,16 @@ class PcsEngine(BaseEngine):
                 except (TypeError, ValueError) as exc:
                     if not use_cache:
                         raise
-                    # The cached encoding was not accepted; re-encode from
-                    # pixels for this prompt and stop trying to reuse it.
-                    self._warn("vision-feature reuse failed (%s); re-encoding", exc)
-                    self._vision_cache_works = False
+                    # Either the cached encoding was not accepted or the
+                    # prompt itself was refused, and only a pass from pixels
+                    # tells which.  If it fails as well, the error is the
+                    # request's and propagates with reuse left as it was; if
+                    # it works, the cache was the problem -- stop reusing it.
                     outputs = model(**forward_kwargs_for(_pixel_inputs(processor, boxes,
                                                                        labels)))
+                    self._warn("vision-feature reuse failed (%s); re-encoded from pixels, "
+                               "and will from now on", exc)
+                    self._vision_cache_works = False
             rep.stage(Stage.DECODING, 0.0)
             results = call_with_supported_kwargs(
                 processor.post_process_instance_segmentation,
@@ -374,7 +385,8 @@ class PcsEngine(BaseEngine):
                 outputs)
             rep.stage(Stage.DECODING, 0.5)
             # Inside run(), so that NaN masks or scores get the float32 retry.
-            return (self._instances_from_results(outputs, results, canvas, text, threshold),
+            return (self._instances_from_results(outputs, results, canvas, text, threshold,
+                                                 limit),
                     ignored)
 
         try:
@@ -390,9 +402,7 @@ class PcsEngine(BaseEngine):
 
         rep.stage(Stage.PACKING, 0.0)
         instances, truncated = build_instances(
-            canvas, canvas_masks,
-            max_instances=min(int(prompt.max_instances), Limits.MAX_INSTANCES),
-            score_threshold=threshold)
+            canvas, canvas_masks, max_instances=limit, score_threshold=threshold)
         rep.stage(Stage.PACKING, 1.0)
         self.mgr.touch()
 
@@ -416,8 +426,19 @@ class PcsEngine(BaseEngine):
 
     # -- result extraction ------------------------------------------------- #
     def _instances_from_results(self, outputs: Any, results: Any, canvas: Size,
-                                label: str, threshold: float) -> List[CanvasMask]:
+                                label: str, threshold: float,
+                                max_instances: Optional[int] = None) -> List[CanvasMask]:
         """``post_process_instance_segmentation`` output -> soft canvas masks.
+
+        Only what can reach the wire is upsampled.  A ``score_threshold`` of 0
+        keeps ~200 queries, and every one of them at 1008x1008 in float32,
+        plus its sigmoid, is gigabytes for at most ``max_instances`` results.
+        So instances are taken in descending score order, never below
+        ``threshold``, and made into canvas masks :data:`_MASK_CHUNK` at a
+        time; a mask with nothing at or above the crop epsilon is skipped, as
+        :func:`build_instances` would; and the walk stops at ``max_instances
+        + 1`` masks -- one past the limit, so that :func:`build_instances` can
+        still tell whether it truncated.
 
         Raises :class:`NumericalFailure` on a non-finite score or mask, so it
         must run inside ``ModelManager.run``.
@@ -440,19 +461,35 @@ class PcsEngine(BaseEngine):
         if len(score_list) == 0:
             return []
 
-        soft, was_soft = self._soft_mask_tensors(outputs, first, masks, canvas, threshold)
+        render, count, state = self._mask_renderer(outputs, masks, canvas, threshold)
+        values = [clamp_score(score) for score in score_list[:count]]
+        order = sorted((i for i, v in enumerate(values) if v >= float(threshold)),
+                       key=lambda i: values[i], reverse=True)
+        want = len(order) if max_instances is None else max(0, int(max_instances)) + 1
+        out: List[CanvasMask] = []
+        done = 0
+        while done < len(order) and len(out) < want:
+            rows = order[done:done + min(_MASK_CHUNK, want - len(out))]
+            done += len(rows)
+            for i, mask in zip(rows, render(rows)):
+                if int(mask.max()) >= DEFAULT_CROP_EPSILON:
+                    out.append(CanvasMask(score=values[i], mask=mask, label=label))
+
+        was_soft = state["soft"]
         if self._soft_masks is None or self._soft_masks != was_soft:
             if not was_soft:
                 self._warn("post-processing returned binarised masks; edge quality "
                            "will be lower than the format allows")
             self._soft_masks = was_soft
+        return out
 
-        return [CanvasMask(score=clamp_score(score), mask=soft[i], label=label)
-                for i, score in enumerate(score_list) if i < len(soft)]
+    def _mask_renderer(self, outputs: Any, masks: Any, canvas: Size, threshold: float
+                       ) -> Tuple[Callable[[List[int]], List[Any]], int, Dict[str, bool]]:
+        """``(render, count, state)`` for the instances the processor kept.
 
-    def _soft_mask_tensors(self, outputs: Any, result: Dict[str, Any], masks: Any,
-                           canvas: Size, threshold: float) -> Tuple[List[Any], bool]:
-        """Soft masks aligned with the instances the processor kept.
+        ``render(rows)`` makes full-canvas uint8 masks for those instance
+        indices, in that order; ``count`` is how many instances there are; and
+        ``state["soft"]`` says whether what was rendered is soft.
 
         ``post_process_instance_segmentation`` returns ``masks`` already
         binarised (``(masks > mask_threshold).to(torch.long)``) and gives no
@@ -473,9 +510,32 @@ class PcsEngine(BaseEngine):
         import torch  # noqa: PLC0415
 
         tensor = masks if isinstance(masks, torch.Tensor) else torch.as_tensor(masks)
+        # Rows are taken by instance below, so make it (N, H, W) first, from
+        # the shapes logits_to_canvas_masks accepts: (H, W), (N, 1, H, W) and
+        # (1, N, H, W).
+        if tensor.dim() == 2:
+            tensor = tensor[None]
+        elif tensor.dim() == 4 and tensor.shape[1] == 1:
+            tensor = tensor[:, 0]
+        elif tensor.dim() == 4 and tensor.shape[0] == 1:
+            tensor = tensor[0]
+        n_kept = int(tensor.shape[0]) if tensor.dim() else 0
+        state = {"soft": True}
+
+        def _index(rows: List[int], device: Any) -> Any:
+            return torch.as_tensor(list(rows), device=device, dtype=torch.long)
+
         if tensor.is_floating_point():
-            return masks_to_canvas_masks(tensor, canvas)
-        n_kept = int(tensor.shape[0])
+            # Probabilities or logits, judged over every instance at once so
+            # that no chunk is read differently from the rest.
+            probabilities = (tensor.numel() > 0 and float(tensor.min()) >= 0.0
+                             and float(tensor.max()) <= 1.0)
+            return (lambda rows: logits_to_canvas_masks(
+                tensor[_index(rows, tensor.device)], canvas,
+                already_probabilities=probabilities)), n_kept, state
+
+        def _binarised(rows: List[int]) -> List[Any]:
+            return masks_to_canvas_masks(tensor[_index(rows, tensor.device)], canvas)[0]
 
         logits = None
         for attr in _MASK_LOGIT_ATTRS:
@@ -499,19 +559,40 @@ class PcsEngine(BaseEngine):
                 keep = hf_keep_indices(values, threshold, str(scores.dtype))
                 flat = logits.reshape(-1, logits.shape[-2], logits.shape[-1])
                 if len(keep) == n_kept and n_kept > 0:
-                    idx = torch.as_tensor(keep, device=flat.device, dtype=torch.long)
-                    # These are logits by construction, so say so: the generic
-                    # helper guesses "probabilities" from a [0, 1] value range,
-                    # and a small mask whose logits all happen to sit in that
-                    # range would skip the sigmoid and come out uniformly grey.
-                    return logits_to_canvas_masks(flat[idx], canvas), True
+                    rendered: List[bool] = []
+
+                    def _soft(rows: List[int]) -> List[Any]:
+                        if state["soft"]:
+                            try:
+                                # These are logits by construction, so say so:
+                                # the generic helper guesses "probabilities"
+                                # from a [0, 1] value range, and a small mask
+                                # whose logits all happen to sit in that range
+                                # would skip the sigmoid and come out grey.
+                                out = logits_to_canvas_masks(
+                                    flat[_index([keep[r] for r in rows], flat.device)],
+                                    canvas)
+                                rendered.append(True)
+                                return out
+                            except NumericalFailure:
+                                raise
+                            except Exception as exc:  # noqa: BLE001 -- see below
+                                if rendered:
+                                    raise   # never mix soft and binarised masks
+                                self._warn("soft-mask recovery failed (%s); using "
+                                           "binarised masks", exc)
+                                state["soft"] = False
+                        return _binarised(rows)
+
+                    return _soft, n_kept, state
                 self._warn("soft-mask selection kept %d rows but the processor "
                            "kept %d; using binarised masks", len(keep), n_kept)
             except NumericalFailure:
                 raise
             except Exception as exc:  # noqa: BLE001 -- never trade a result for softness
                 self._warn("soft-mask recovery failed (%s); using binarised masks", exc)
-        return masks_to_canvas_masks(tensor, canvas)
+        state["soft"] = False
+        return _binarised, n_kept, state
 
     # -- plumbing ---------------------------------------------------------- #
     def _exemplar_payload(self, prompt: TextPrompt

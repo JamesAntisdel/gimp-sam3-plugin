@@ -28,11 +28,15 @@ What goes in, and nothing else:
 
 The build refuses to run outside a git checkout, refuses tracked symlinks and
 submodules, and refuses uncommitted changes to the files it would ship unless
-``--allow-dirty`` is given, so a release is always a commit.  Entries are
-sorted, stamped with the commit's time (or ``SOURCE_DATE_EPOCH``), and carry
-POSIX permissions -- ``0644``, or ``0755`` for the entry script and anything
-git records as executable -- so the same commit gives the same zip, and a zip
-built on Windows still extracts with GIMP's executable bit on Linux and macOS.
+``--allow-dirty`` is given, so a release is always a commit.  File contents
+come from that commit -- git's blobs, not the working tree, whose line endings
+depend on how the checkout was made (Git for Windows defaults to
+``core.autocrlf=true``).  Entries are sorted, stamped with the commit's time
+(or ``SOURCE_DATE_EPOCH``), and carry POSIX permissions -- ``0644``, or
+``0755`` for the entry script and anything git records as executable -- so the
+same commit gives the same zip on any machine, and a zip built on Windows still
+extracts with GIMP's executable bit on Linux and macOS.  ``--allow-dirty``
+packages the working tree as it is.
 
 Usage::
 
@@ -82,11 +86,12 @@ def plugin_version(source: Path) -> str:
     return match.group(1) if match else "0.0.0"
 
 
-def _git_text(cwd: Path, *args) -> str:
+def _git_bytes(cwd: Path, *args, stdin: bytes = None) -> bytes:
     try:
         proc = subprocess.run(
             ["git", "-C", str(cwd)] + list(args),
-            stdin=subprocess.DEVNULL,
+            input=stdin,
+            stdin=None if stdin is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=60,
@@ -100,7 +105,41 @@ def _git_text(cwd: Path, *args) -> str:
             "files git tracks; clone the repository and build from the clone."
             % (cwd, detail or "git %s failed" % args[0])
         )
-    return proc.stdout.decode("utf-8", "replace")
+    return proc.stdout
+
+
+def _git_text(cwd: Path, *args) -> str:
+    return _git_bytes(cwd, *args).decode("utf-8", "replace")
+
+
+def committed_files(source: Path):
+    """``{relative Path: bytes}`` for every file ``HEAD`` holds under
+    ``source``, read from git's object store, not the working tree."""
+    listing = _git_bytes(source, "ls-tree", "-r", "-z", "HEAD", "--", ".")
+    shas = []
+    for record in listing.split(b"\0"):
+        if not record:
+            continue
+        meta, _, path = record.partition(b"\t")
+        fields = meta.split(b" ")
+        if len(fields) == 3 and fields[1] == b"blob":
+            shas.append((Path(os.fsdecode(path)), fields[2]))
+    if not shas:
+        return {}
+    # One process for every blob; --batch answers in the order it is asked.
+    out = _git_bytes(source, "cat-file", "--batch",
+                     stdin=b"".join(sha + b"\n" for _rel, sha in shas))
+    contents, pos = {}, 0
+    for rel, sha in shas:
+        eol = out.index(b"\n", pos)
+        header = out[pos:eol].split(b" ")
+        if len(header) != 3 or header[0] != sha or header[1] != b"blob":
+            raise BuildError("git cat-file gave an unexpected answer for %s" % rel.as_posix())
+        start = eol + 1
+        size = int(header[2])
+        contents[rel] = out[start:start + size]
+        pos = start + size + 1  # the newline after each object
+    return contents
 
 
 def uncommitted_changes(source: Path):
@@ -196,7 +235,20 @@ def build(out: Path = None, source: Path = None, allow_dirty: bool = False) -> P
     out = out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    entries = [("%s/%s" % (PLUGIN_NAME, rel.as_posix()), mode, (source / rel).read_bytes())
+    if allow_dirty:
+        # A test build: the working tree, uncommitted changes and all.
+        def read(rel: Path) -> bytes:
+            return (source / rel).read_bytes()
+    else:
+        # The commit's bytes, the same on every machine; the tree is clean,
+        # so they are the files release_files() listed.
+        committed = committed_files(source)
+        missing = [rel.as_posix() for rel, _ in files if rel not in committed]
+        if missing:
+            raise BuildError("not committed at HEAD:\n  %s" % "\n  ".join(missing))
+        read = committed.__getitem__
+
+    entries = [("%s/%s" % (PLUGIN_NAME, rel.as_posix()), mode, read(rel))
                for rel, mode in files]
     if "LICENSE" not in shipped:
         entries.append(("%s/LICENSE" % PLUGIN_NAME, FILE_MODE, license_file.read_bytes()))

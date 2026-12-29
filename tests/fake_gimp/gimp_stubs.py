@@ -29,6 +29,18 @@ What is modelled faithfully
   layer or channel becomes the selected one, ``add_mask`` turns edit-mask on,
   and ``get_selected_drawables()`` answers the mask or the channels exactly
   where GIMP does.
+* Duplicating a layer (``copy()``, ``new_from_drawable()``) carries its
+  visibility, opacity, mode, locks and layer mask, as ``gimp_layer_duplicate``
+  does, and the copy of a group is a group with copies of its members;
+  ``remove_mask(MaskApplyMode.APPLY)`` bakes the mask into alpha;
+  ``flatten()`` returns ``None`` when no layer is visible.
+* A call the PDB refuses returns ``False`` and is listed in
+  :data:`Gimp.refusals`: applying the mask of a group or of a layer with
+  locked pixels, adding a second mask, removing one that is not there.
+  Checked against GIMP 3.2.8, which also shows the user a message for each.
+* Item names are marshalled like PyGObject marshals a ``gchar *``: a name
+  that cannot be encoded as UTF-8 raises ``UnicodeEncodeError``.
+* ``Gimp.Path`` and the image's path list, enough for vector-path output.
 
 What is deliberately *not* faithful  (do not assert on these)
 -------------------------------------------------------------
@@ -384,6 +396,20 @@ _TYPE_FORMAT = {
 class LayerMode(object):
     NORMAL = 28
     NORMAL_LEGACY = 0
+    #: Carried and copied like any mode, but composited as NORMAL: the stub
+    #: models only normal-mode blending (see the module docstring).
+    MULTIPLY = 30
+
+
+class MaskApplyMode(object):
+    """``GimpMaskApplyMode``: what ``remove_mask`` does with the mask."""
+
+    APPLY = 0
+    DISCARD = 1
+
+
+class PathStrokeType(object):
+    BEZIER = 0
 
 
 class InterpolationType(object):
@@ -576,9 +602,25 @@ def _name(item):
     return fn() if callable(fn) else repr(item)
 
 
+def _gchararray(value):
+    """What PyGObject does to a ``str`` passed as a ``gchar *``: encode it as
+    strict UTF-8.  A lone surrogate (``"\\ud800"``) cannot be encoded, and the
+    real binding raises ``UnicodeEncodeError`` before GIMP sees the call --
+    modelled on PyGObject's marshalling, for item names."""
+    if isinstance(value, str):
+        value.encode("utf-8")
+    return value
+
+
 # --------------------------------------------------------------------------- #
 # Gimp items
 # --------------------------------------------------------------------------- #
+def _refuse(procedure, reason):
+    """The PDB turning a call down: ``False`` to the caller, never an exception."""
+    Gimp.refusals.append((procedure, reason))
+    return False
+
+
 class _Item(object):
     _next_id = 1
 
@@ -596,6 +638,7 @@ class _Item(object):
         return self._name
 
     def set_name(self, name):
+        _gchararray(name)
         image = self._image
         if isinstance(image, Image) and image._is_attached(self) and name != self._name:
             image._record_rename(self, image._is_attached, self._name, name,
@@ -713,19 +756,46 @@ class Layer(Drawable):
         self.mode = LayerMode.NORMAL
         self.mask = None
         self.edit_mask = False
+        self.apply_mask = False
+        self.lock_content = False
 
     # -- constructors ------------------------------------------------------ #
     @staticmethod
     def new(image, name, width, height, image_type, opacity, mode):
+        _gchararray(name)
         Gimp.calls.append(("Layer.new", (name, width, height, image_type)))
         layer = Layer(image, name, width, height, image_type)
         layer.opacity = float(opacity)
         layer.mode = mode
         return layer
 
+    def _copy_layer_state(self, dup):
+        """What ``gimp_layer_duplicate`` carries over besides the pixels
+        (per ``gimplayer.c`` / ``gimpitem.c``): visibility (the
+        item duplicate), locks, mode and opacity, and the layer mask with its
+        edit and apply flags -- the mask is duplicated as a mask of the new
+        layer."""
+        dup.visible = self.visible
+        dup.lock_content = self.lock_content
+        dup.mode = self.mode
+        dup.opacity = self.opacity
+        if self.mask is not None:
+            mask = LayerMask(dup._image, self.mask.get_name(), self.mask.get_width(),
+                             self.mask.get_height(), tuple(dup._offsets))
+            mask._buffer.data[:] = self.mask._buffer.data
+            mask._layer = dup
+            dup.mask = mask
+            dup.edit_mask = self.edit_mask
+            dup.apply_mask = self.apply_mask
+        return dup
+
     @staticmethod
     def new_from_drawable(drawable, dest_image):
-        """``gimp_layer_new_from_drawable`` -- copy pixels into another image."""
+        """``gimp_layer_new_from_drawable`` -- copy pixels into another image.
+
+        The copy is ``gimp_item_convert`` of the drawable, i.e. a duplicate:
+        a hidden, translucent or Multiply layer stays hidden, translucent or
+        Multiply in the destination, and a layer's mask comes along."""
         Gimp.calls.append(("Layer.new_from_drawable", (drawable.get_name(),)))
         fmt = drawable.get_format()
         image_type = ImageType.RGBA_IMAGE
@@ -744,6 +814,10 @@ class Layer(Drawable):
         )
         layer._buffer.data[:] = drawable.get_buffer().data
         layer.opacity = drawable.get_opacity()
+        if isinstance(drawable, Layer):
+            drawable._copy_layer_state(layer)
+        else:
+            layer.visible = drawable.visible
         return layer
 
     @staticmethod
@@ -767,7 +841,8 @@ class Layer(Drawable):
 
         ``outputs._duplicate_for_mask`` copies the source layer before masking
         it so the user's original is never touched; the copy keeps the offsets
-        and the caller inserts it.
+        and the caller inserts it.  Like ``gimp_layer_copy`` it brings the
+        layer mask along (see :meth:`_copy_layer_state`).
         """
         Gimp.calls.append(("Layer.copy", (self._name,)))
         dup = Layer(
@@ -775,10 +850,14 @@ class Layer(Drawable):
             self.image_type, tuple(self._offsets),
         )
         dup._buffer.data[:] = self._buffer.data
-        dup.opacity = self.opacity
-        dup.mode = self.mode
-        dup.visible = self.visible
-        return dup
+        return self._copy_layer_state(dup)
+
+    def get_mode(self):
+        return self.mode
+
+    def set_mode(self, mode):
+        self.mode = mode
+        return True
 
     def add_alpha(self):
         """``gimp_layer_add_alpha`` -- promote RGB to RGBA (opaque)."""
@@ -833,18 +912,23 @@ class Layer(Drawable):
     def add_mask(self, mask):
         """``gimp-layer-add-mask``: attaches the mask *and* turns on
         edit-mask (``gimp_layer_add_mask (layer, mask, TRUE, TRUE, ...)``),
-        so the image's selected drawable becomes the mask from here on."""
+        so the image's selected drawable becomes the mask from here on.  A
+        layer takes one mask, and a mask is added once in its life."""
+        if self.mask is not None:
+            return _refuse("gimp-layer-add-mask", "the layer already has a mask")
+        if mask._layer is not None:
+            return _refuse("gimp-layer-add-mask", "the mask has already been added")
         self.mask = mask
         mask._layer = self
         mask._offsets = list(self._offsets)
-        self.edit_mask = True
+        self.edit_mask = self.apply_mask = True
         image = self._image
         if isinstance(image, Image) and image._is_attached(self):
             def undo():
-                self.mask, self.edit_mask = None, False
+                self.mask, self.edit_mask, self.apply_mask = None, False, False
 
             def redo():
-                self.mask, self.edit_mask = mask, True
+                self.mask, self.edit_mask, self.apply_mask = mask, True, True
 
             image._undo_record("layer-mask-add", undo, redo)
         return True
@@ -859,20 +943,74 @@ class Layer(Drawable):
         self.edit_mask = bool(edit) and self.mask is not None
         return True
 
-    def remove_mask(self, mode=0):
+    def get_apply_mask(self):
+        """Whether the mask is switched on, i.e. hides anything at all."""
+        return self.apply_mask
+
+    def set_apply_mask(self, apply):
+        if self.mask is None:
+            return _refuse("gimp-layer-set-apply-mask", "the layer has no mask")
+        self.apply_mask = bool(apply)
+        return True
+
+    def get_lock_content(self):
+        return self.lock_content
+
+    def set_lock_content(self, lock):
+        self.lock_content = bool(lock)
+        return True
+
+    def remove_mask(self, mode=MaskApplyMode.DISCARD):
+        """``gimp_layer_remove_mask``.  ``DISCARD`` drops the mask;
+        ``APPLY`` first multiplies it into the layer's alpha, adding an
+        alpha channel to a layer that has none (``gimp_layer_apply_mask``),
+        so what the mask hid stays hidden -- and so does what a switched-off
+        mask would hide.  That rewrites pixels, so it is refused for a group
+        and for locked pixels.  Undo puts back both the mask and the pixels."""
         mask = self.mask
+        if mask is None:
+            return _refuse("gimp-layer-remove-mask", "the layer has no mask")
+        if mode == MaskApplyMode.APPLY:
+            if self.is_group():
+                return _refuse("gimp-layer-remove-mask", "a group mask cannot be applied")
+            if self.lock_content:
+                return _refuse("gimp-layer-remove-mask", "the layer's pixels are locked")
+        old_state = (self._buffer, self.image_type)
+        old_flags = (self.edit_mask, self.apply_mask)
+        if mode == MaskApplyMode.APPLY:
+            self._bake_mask(mask)
+        new_state = (self._buffer, self.image_type)
         self.mask = None
-        self.edit_mask = False
+        self.edit_mask = self.apply_mask = False
         image = self._image
-        if mask is not None and isinstance(image, Image) and image._is_attached(self):
+        if isinstance(image, Image) and image._is_attached(self):
             def undo():
                 self.mask = mask
+                self.edit_mask, self.apply_mask = old_flags
+                self._buffer, self.image_type = old_state
 
             def redo():
                 self.mask = None
+                self.edit_mask = self.apply_mask = False
+                self._buffer, self.image_type = new_state
 
             image._undo_record("layer-mask-remove", undo, redo)
         return True
+
+    def _bake_mask(self, mask):
+        """Replace the buffer with one whose alpha is ``alpha * mask / 255``."""
+        new_type = {ImageType.RGB_IMAGE: ImageType.RGBA_IMAGE,
+                    ImageType.GRAY_IMAGE: ImageType.GRAYA_IMAGE}.get(
+                        self.image_type, self.image_type)
+        fmt = _TYPE_FORMAT[new_type]
+        n = self.get_width() * self.get_height()
+        data = bytearray(_convert(self._buffer.data, self.get_format(), fmt, n))
+        comps = format_components(fmt)
+        alpha = data[comps - 1::comps]
+        m = mask.get_buffer().data
+        data[comps - 1::comps] = bytes((a * v + 127) // 255 for a, v in zip(alpha, m))
+        self.image_type = new_type
+        self._buffer = Buffer(0, 0, self.get_width(), self.get_height(), fmt, data)
 
     @staticmethod
     def from_mask(mask):
@@ -936,6 +1074,7 @@ class Channel(Drawable):
     @staticmethod
     def new(image, name, width, height, opacity, color):
         """``gimp_channel_new`` -- a new channel is filled with 0."""
+        _gchararray(name)
         Gimp.calls.append(("Channel.new", (name, width, height)))
         ch = Channel(image, name, width, height)
         ch.opacity = float(opacity)
@@ -979,6 +1118,7 @@ class GroupLayer(Layer):
         GIMP 3.0 cycle, so both arities exist in the wild and ``outputs._new_group``
         tries them in order.  Modelling both is what makes that fallback testable.
         """
+        _gchararray(name)
         Gimp.calls.append(("GroupLayer.new", (name,)))
         return GroupLayer(image, name if name is not None else "Layer Group")
 
@@ -987,6 +1127,41 @@ class GroupLayer(Layer):
 
     def get_children(self):
         return list(self.children)
+
+    def copy(self):
+        """A group's copy is a group holding copies of its members."""
+        Gimp.calls.append(("Layer.copy", (self._name,)))
+        dup = GroupLayer(self._image, self._name)
+        dup._offsets = list(self._offsets)
+        dup.children = [child.copy() for child in self.children]
+        return self._copy_layer_state(dup)
+
+
+class Path(_Item):
+    """``Gimp.Path`` -- a named list of strokes, hidden until shown
+    (``gimp_path_new``).  Enough for ``outputs.build_path``."""
+
+    def __init__(self, image, name):
+        _Item.__init__(self, image, name)
+        self.strokes = []
+        self.visible = False
+
+    @staticmethod
+    def new(image, name):
+        _gchararray(name)
+        Gimp.calls.append(("Path.new", (name,)))
+        return Path(image, name)
+
+    def stroke_new_from_points(self, stroke_type, controlpoints, closed):
+        self.strokes.append((stroke_type, list(controlpoints), bool(closed)))
+        return len(self.strokes)
+
+    def get_visible(self):
+        return self.visible
+
+    def set_visible(self, visible):
+        self.visible = bool(visible)
+        return True
 
 
 # --------------------------------------------------------------------------- #
@@ -1041,7 +1216,7 @@ def _project(image, background=None):
         ok, ox, oy = layer.get_offsets()
         lw, lh = layer.get_width(), layer.get_height()
         rgba = _convert(layer.get_buffer().data, layer.get_format(), "R'G'B'A u8", lw * lh)
-        mask = layer.get_mask()
+        mask = layer.get_mask() if layer.get_apply_mask() else None
         mask_data = mask.get_buffer().data if mask is not None else None
         opacity = float(layer.opacity) / 100.0
         for ly in range(lh):
@@ -1082,8 +1257,10 @@ class Image(UndoModel):
         self._base_type = base_type
         self._layers = []
         self._channels = []
+        self._paths = []
         self._selected = []
         self._selected_channels = []
+        self._selected_paths = []
         self._valid = True
         self.undo_depth = 0
         self.undo_groups = []
@@ -1171,7 +1348,7 @@ class Image(UndoModel):
         return out
 
     def _is_attached(self, item):
-        if item in self._channels or item in self._layers:
+        if item in self._channels or item in self._layers or item in self._paths:
             return True
         if any(item in group.children for group in self._all_groups()):
             return True
@@ -1225,6 +1402,36 @@ class Image(UndoModel):
                                   position, self._is_attached)
         if channel in self._selected_channels:
             self._selected_channels = [c for c in self._selected_channels if c is not channel]
+        return True
+
+    # -- paths ---------------------------------------------------------------- #
+    def get_paths(self):
+        return list(self._paths)
+
+    def insert_path(self, path, parent=None, position=0):
+        Gimp.calls.append(("Image.insert_path", (path.get_name(), position)))
+        path._image = self
+        position = len(self._paths) if position < 0 else min(position, len(self._paths))
+        self._paths.insert(position, path)
+        self._record_item_added("path-add", lambda: self._paths, path, position,
+                                self._is_attached)
+        return True
+
+    def remove_path(self, path):
+        if path not in self._paths:
+            return False
+        position = self._paths.index(path)
+        self._paths.remove(path)
+        self._record_item_removed("path-remove", lambda: self._paths, path, position,
+                                  self._is_attached)
+        self._selected_paths = [p for p in self._selected_paths if p is not path]
+        return True
+
+    def get_selected_paths(self):
+        return list(self._selected_paths)
+
+    def set_selected_paths(self, paths):
+        self._selected_paths = [p for p in paths if p in self._paths]
         return True
 
     # -- selection ---------------------------------------------------------- #
@@ -1317,8 +1524,14 @@ class Image(UndoModel):
         return dup
 
     def flatten(self):
-        """``gimp_image_flatten`` -- composite onto the context background."""
+        """``gimp_image_flatten`` -- composite onto the context background.
+
+        With no visible layer GIMP refuses ("Cannot flatten an image without
+        any visible layer") and libgimp hands back NULL -- ``None`` here, with
+        the image left as it was (per ``gimpimage-merge.c``)."""
         Gimp.calls.append(("Image.flatten", (self.id,)))
+        if not any(layer.visible for layer in self._layers):
+            return None
         bg = _CONTEXT[-1]["background"].as_bytes()[:3]
         rgba = _project(self, background=bg)
         rgb = _convert(rgba, "R'G'B'A u8", "R'G'B' u8", self._width * self._height)
@@ -1672,6 +1885,7 @@ def _message(text):
 def reset():
     """Clear recorded calls, the live-image registry and the context stack."""
     del Gimp.calls[:]
+    del Gimp.refusals[:]
     del Gegl.calls[:]
     del _REGISTRY[:]
     del _CONTEXT[1:]
@@ -1747,10 +1961,13 @@ Gimp = _module(
         "LayerMask": LayerMask,
         "Drawable": Drawable,
         "Item": _Item,
+        "Path": Path,
         "Selection": Selection,
         "ImageBaseType": ImageBaseType,
         "ImageType": ImageType,
         "LayerMode": LayerMode,
+        "MaskApplyMode": MaskApplyMode,
+        "PathStrokeType": PathStrokeType,
         "InterpolationType": InterpolationType,
         "ChannelOps": ChannelOps,
         "MergeType": MergeType,
@@ -1769,6 +1986,7 @@ Gimp = _module(
         "progress_end": _progress_end,
         "message": _message,
         "calls": [],
+        "refusals": [],
         "reset": reset,
         "live_images": live_images,
     },
