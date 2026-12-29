@@ -80,9 +80,11 @@ authority on field names and types; mirror it.
   rejected with `400 bad_request`. A body the endpoint does not use (on a
   `GET` or `DELETE`, or after an error) is read and discarded up to 64 KiB,
   within 5 s in all, so the connection stays usable; anything larger or slower
-  closes the connection after the response (`Connection: close`). On a
-  connection that is closing anyway -- a `401` or `403`, or any other response
-  that carries `Connection: close` -- the body is not read at all.
+  closes the connection after the response (`Connection: close`). A small body
+  is discarded the same way when the response closes the connection anyway,
+  because closing a socket with unread bytes resets it and can cost the client
+  the response. After a `401`, a `403` or one of the HTTP layer's own refusals
+  (§4) even a small body is left unread.
 * Media types:
 
   | Purpose | `Content-Type` |
@@ -1474,7 +1476,7 @@ Every protocol test in `tests/daemon/` runs against the stub.
 | connection idle | 10 s before the first request, 120 s between requests | closed |
 | request head | request line + headers within 10 s in total | closed |
 | request I/O | 15 s per read or write once a request has begun; a response body is written in pieces of at most 1 MiB, each with its own 15 s | a stalled body is `400 bad_request`; closed |
-| unused request body | read and discarded up to 64 KiB within 5 s in all; never on a connection already closing (`401`, `403`) | closed |
+| unused request body | read and discarded up to 64 KiB within 5 s in all; left unread after a `401` or `403` (§1) | closed |
 
 The protocol numbers appear in `sam3gimpd.types.Limits` and in `/hello`'s
 `limits` object. `types.Limits` is the source of truth; keep the other two in
