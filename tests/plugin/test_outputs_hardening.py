@@ -69,11 +69,12 @@ def _selection(img):
 
 
 def _effective_alpha(layer, x, y):
-    """What the layer contributes at layer pixel (x, y): alpha times mask."""
+    """What the layer contributes at layer pixel (x, y): alpha times mask.
+    A group has no pixels of its own, so only its mask counts."""
     px = layer.pixel(x, y)
-    alpha = px[-1] if layer.has_alpha() else 255
+    alpha = px[-1] if layer.has_alpha() and not layer.is_group() else 255
     mask = layer.get_mask()
-    if mask is not None:
+    if mask is not None and layer.get_apply_mask():
         alpha = alpha * mask.pixel(x, y)[0] // 255
     return alpha
 
@@ -231,6 +232,24 @@ class TestAnExistingLayerMaskIsKept:
         layer.add_mask(mask)
         return img, layer
 
+    def _masked_source(self, stubs, kind):
+        """:meth:`_masked`, on a plain layer, one with locked pixels, or a group."""
+        if kind != "group":
+            img, layer = self._masked(stubs)
+            layer.set_lock_content(kind == "locked")
+            return img, layer
+        img, _backdrop = _image(stubs)
+        group = stubs.GroupLayer.new(img, "group")
+        img.insert_layer(group, None, 0)
+        child = stubs.Layer.new(img, "child", 24, 16, stubs.ImageType.RGBA_IMAGE, 100.0,
+                                stubs.LayerMode.NORMAL)
+        child.fill_bytes(bytes((9, 9, 9, 255)) * (24 * 16))
+        img.insert_layer(child, group, 0)
+        mask = group.create_mask(stubs.AddMaskType.WHITE)
+        mask.get_buffer().data[:24 * 8] = bytes(24 * 8)
+        group.add_mask(mask)
+        return img, group
+
     def _full_frame(self):
         return _result([Instance(0, 0.9, "x", (0, 0, 24, 16), 24, 16, _solid(24, 16))], 24, 16)
 
@@ -251,6 +270,64 @@ class TestAnExistingLayerMaskIsKept:
         assert target.get_mask() is not None
         assert _effective_alpha(target, 3, 3) == 0, "pixels the user had masked out reappeared"
         assert _effective_alpha(target, 3, 12) == 255
+
+    @pytest.mark.parametrize("switched_on", [True, False], ids=["mask-on", "mask-off"])
+    @pytest.mark.parametrize("kind", ["layer", "locked", "group"])
+    @pytest.mark.parametrize("mode,duplicate", [
+        (OutputMode.LAYER_MASKS, True),
+        (OutputMode.LAYER_MASKS, False),
+        (OutputMode.LAYER_GROUPS, True),
+    ], ids=["masks-duplicate", "masks-in-place", "groups"])
+    def test_the_result_shows_what_the_layer_showed_inside_the_object(
+            self, fake_gimp, mode, duplicate, kind, switched_on):
+        """A mask that is on keeps hiding the top half; one that is off never
+        hid anything.  Outside the object nothing shows either way."""
+        img, layer = self._masked_source(fake_gimp, kind)
+        layer.set_apply_mask(switched_on)
+        result = _result([Instance(0, 0.9, "x", (4, 2, 20, 14), 16, 12, _solid(16, 12))], 24, 16)
+        applied = apply_result(img, result, OutputOptions(
+            mode=mode, duplicate_layer=duplicate, flush_displays=False), layer=layer)
+        target, = applied.layers
+        assert target.is_group() is (kind == "group")
+        assert target.get_apply_mask() is True
+        shown = {(6, 4): 255 if switched_on is False else 0,   # object, old mask black
+                 (6, 11): 255,                                 # object, old mask white
+                 (1, 4): 0, (1, 11): 0}                        # not the object
+        assert {at: _effective_alpha(target, *at) for at in shown} == shown
+        masking = [r for r in fake_gimp.Gimp.refusals if "mask" in r[0]]
+        assert masking == []
+
+    @pytest.mark.parametrize("switched_on", [True, False], ids=["mask-on", "mask-off"])
+    def test_a_failed_in_place_apply_puts_the_old_mask_back(self, fake_gimp, monkeypatch,
+                                                            switched_on):
+        img, layer = self._masked(fake_gimp)
+        layer.set_apply_mask(switched_on)
+        layer.set_edit_mask(False)
+        before = bytes(layer.get_mask().get_buffer().data)
+
+        def boom(*_args):
+            raise RuntimeError("no memory for the selection")
+
+        monkeypatch.setattr(outputs, "_settle_selection", boom)
+        with pytest.raises(RuntimeError):
+            apply_result(img, self._full_frame(), OutputOptions(
+                mode=OutputMode.LAYER_MASKS, duplicate_layer=False, flush_displays=False),
+                layer=layer)
+        assert bytes(layer.get_mask().get_buffer().data) == before
+        assert layer.get_apply_mask() is switched_on and layer.get_edit_mask() is False
+        img.undo()
+        img.redo()
+        assert img.criticals == []
+
+    @pytest.mark.parametrize("call", ["remove_mask", "add_mask"])
+    def test_a_refused_mask_is_an_error_not_a_success(self, fake_gimp, monkeypatch, call):
+        stubs = fake_gimp
+        img, layer = self._masked(stubs)
+        monkeypatch.setattr(stubs.Layer, call, lambda *a: False)
+        with pytest.raises(outputs.OutputError, match="refused"):
+            apply_result(img, self._full_frame(), OutputOptions(
+                mode=OutputMode.LAYER_MASKS, flush_displays=False), layer=layer)
+        assert img.get_layers() == [layer]
 
     def test_undo_brings_back_the_old_mask_and_pixels(self, fake_gimp):
         img, layer = self._masked(fake_gimp)

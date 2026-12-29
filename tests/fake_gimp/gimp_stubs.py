@@ -30,10 +30,14 @@ What is modelled faithfully
   and ``get_selected_drawables()`` answers the mask or the channels exactly
   where GIMP does.
 * Duplicating a layer (``copy()``, ``new_from_drawable()``) carries its
-  visibility, opacity, mode and layer mask, as ``gimp_layer_duplicate`` does;
+  visibility, opacity, mode, locks and layer mask, as ``gimp_layer_duplicate``
+  does, and the copy of a group is a group with copies of its members;
   ``remove_mask(MaskApplyMode.APPLY)`` bakes the mask into alpha;
-  ``flatten()`` returns ``None`` when no layer is visible.  These follow
-  GIMP's source as remembered, not as checked against a running GIMP.
+  ``flatten()`` returns ``None`` when no layer is visible.
+* A call the PDB refuses returns ``False`` and is listed in
+  :data:`Gimp.refusals`: applying the mask of a group or of a layer with
+  locked pixels, adding a second mask, removing one that is not there.
+  Checked against GIMP 3.2.8, which also shows the user a message for each.
 * Item names are marshalled like PyGObject marshals a ``gchar *``: a name
   that cannot be encoded as UTF-8 raises ``UnicodeEncodeError``.
 * ``Gimp.Path`` and the image's path list, enough for vector-path output.
@@ -611,6 +615,12 @@ def _gchararray(value):
 # --------------------------------------------------------------------------- #
 # Gimp items
 # --------------------------------------------------------------------------- #
+def _refuse(procedure, reason):
+    """The PDB turning a call down: ``False`` to the caller, never an exception."""
+    Gimp.refusals.append((procedure, reason))
+    return False
+
+
 class _Item(object):
     _next_id = 1
 
@@ -746,6 +756,8 @@ class Layer(Drawable):
         self.mode = LayerMode.NORMAL
         self.mask = None
         self.edit_mask = False
+        self.apply_mask = False
+        self.lock_content = False
 
     # -- constructors ------------------------------------------------------ #
     @staticmethod
@@ -760,9 +772,11 @@ class Layer(Drawable):
     def _copy_layer_state(self, dup):
         """What ``gimp_layer_duplicate`` carries over besides the pixels
         (per ``gimplayer.c`` / ``gimpitem.c``): visibility (the
-        item duplicate), mode and opacity, and the layer mask with its
-        edit flag -- the mask is duplicated as a mask of the new layer."""
+        item duplicate), locks, mode and opacity, and the layer mask with its
+        edit and apply flags -- the mask is duplicated as a mask of the new
+        layer."""
         dup.visible = self.visible
+        dup.lock_content = self.lock_content
         dup.mode = self.mode
         dup.opacity = self.opacity
         if self.mask is not None:
@@ -772,6 +786,7 @@ class Layer(Drawable):
             mask._layer = dup
             dup.mask = mask
             dup.edit_mask = self.edit_mask
+            dup.apply_mask = self.apply_mask
         return dup
 
     @staticmethod
@@ -897,18 +912,23 @@ class Layer(Drawable):
     def add_mask(self, mask):
         """``gimp-layer-add-mask``: attaches the mask *and* turns on
         edit-mask (``gimp_layer_add_mask (layer, mask, TRUE, TRUE, ...)``),
-        so the image's selected drawable becomes the mask from here on."""
+        so the image's selected drawable becomes the mask from here on.  A
+        layer takes one mask, and a mask is added once in its life."""
+        if self.mask is not None:
+            return _refuse("gimp-layer-add-mask", "the layer already has a mask")
+        if mask._layer is not None:
+            return _refuse("gimp-layer-add-mask", "the mask has already been added")
         self.mask = mask
         mask._layer = self
         mask._offsets = list(self._offsets)
-        self.edit_mask = True
+        self.edit_mask = self.apply_mask = True
         image = self._image
         if isinstance(image, Image) and image._is_attached(self):
             def undo():
-                self.mask, self.edit_mask = None, False
+                self.mask, self.edit_mask, self.apply_mask = None, False, False
 
             def redo():
-                self.mask, self.edit_mask = mask, True
+                self.mask, self.edit_mask, self.apply_mask = mask, True, True
 
             image._undo_record("layer-mask-add", undo, redo)
         return True
@@ -923,27 +943,55 @@ class Layer(Drawable):
         self.edit_mask = bool(edit) and self.mask is not None
         return True
 
+    def get_apply_mask(self):
+        """Whether the mask is switched on, i.e. hides anything at all."""
+        return self.apply_mask
+
+    def set_apply_mask(self, apply):
+        if self.mask is None:
+            return _refuse("gimp-layer-set-apply-mask", "the layer has no mask")
+        self.apply_mask = bool(apply)
+        return True
+
+    def get_lock_content(self):
+        return self.lock_content
+
+    def set_lock_content(self, lock):
+        self.lock_content = bool(lock)
+        return True
+
     def remove_mask(self, mode=MaskApplyMode.DISCARD):
         """``gimp_layer_remove_mask``.  ``DISCARD`` drops the mask;
         ``APPLY`` first multiplies it into the layer's alpha, adding an
         alpha channel to a layer that has none (``gimp_layer_apply_mask``),
-        so what the mask hid stays hidden.  Undo puts back
-        both the mask and the pixels."""
+        so what the mask hid stays hidden -- and so does what a switched-off
+        mask would hide.  That rewrites pixels, so it is refused for a group
+        and for locked pixels.  Undo puts back both the mask and the pixels."""
         mask = self.mask
+        if mask is None:
+            return _refuse("gimp-layer-remove-mask", "the layer has no mask")
+        if mode == MaskApplyMode.APPLY:
+            if self.is_group():
+                return _refuse("gimp-layer-remove-mask", "a group mask cannot be applied")
+            if self.lock_content:
+                return _refuse("gimp-layer-remove-mask", "the layer's pixels are locked")
         old_state = (self._buffer, self.image_type)
-        if mask is not None and mode == MaskApplyMode.APPLY:
+        old_flags = (self.edit_mask, self.apply_mask)
+        if mode == MaskApplyMode.APPLY:
             self._bake_mask(mask)
         new_state = (self._buffer, self.image_type)
         self.mask = None
-        self.edit_mask = False
+        self.edit_mask = self.apply_mask = False
         image = self._image
-        if mask is not None and isinstance(image, Image) and image._is_attached(self):
+        if isinstance(image, Image) and image._is_attached(self):
             def undo():
                 self.mask = mask
+                self.edit_mask, self.apply_mask = old_flags
                 self._buffer, self.image_type = old_state
 
             def redo():
                 self.mask = None
+                self.edit_mask = self.apply_mask = False
                 self._buffer, self.image_type = new_state
 
             image._undo_record("layer-mask-remove", undo, redo)
@@ -1080,6 +1128,14 @@ class GroupLayer(Layer):
     def get_children(self):
         return list(self.children)
 
+    def copy(self):
+        """A group's copy is a group holding copies of its members."""
+        Gimp.calls.append(("Layer.copy", (self._name,)))
+        dup = GroupLayer(self._image, self._name)
+        dup._offsets = list(self._offsets)
+        dup.children = [child.copy() for child in self.children]
+        return self._copy_layer_state(dup)
+
 
 class Path(_Item):
     """``Gimp.Path`` -- a named list of strokes, hidden until shown
@@ -1160,7 +1216,7 @@ def _project(image, background=None):
         ok, ox, oy = layer.get_offsets()
         lw, lh = layer.get_width(), layer.get_height()
         rgba = _convert(layer.get_buffer().data, layer.get_format(), "R'G'B'A u8", lw * lh)
-        mask = layer.get_mask()
+        mask = layer.get_mask() if layer.get_apply_mask() else None
         mask_data = mask.get_buffer().data if mask is not None else None
         opacity = float(layer.opacity) / 100.0
         for ly in range(lh):
@@ -1829,6 +1885,7 @@ def _message(text):
 def reset():
     """Clear recorded calls, the live-image registry and the context stack."""
     del Gimp.calls[:]
+    del Gimp.refusals[:]
     del Gegl.calls[:]
     del _REGISTRY[:]
     del _CONTEXT[1:]
@@ -1929,6 +1986,7 @@ Gimp = _module(
         "progress_end": _progress_end,
         "message": _message,
         "calls": [],
+        "refusals": [],
         "reset": reset,
         "live_images": live_images,
     },

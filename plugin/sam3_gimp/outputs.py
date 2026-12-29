@@ -1031,7 +1031,8 @@ def _selection_select(image, op: str, item) -> None:
     G = _gimp()
     select_item = getattr(image, "select_item", None)
     if callable(select_item):
-        select_item(_channel_op(op), item)
+        if select_item(_channel_op(op), item) is False:
+            raise OutputError("GIMP refused to select %r" % (_name_of(item),))
         return
     if op == SelectionOp.REPLACE:
         G.Selection.load(item)
@@ -1666,7 +1667,7 @@ def _item_position(image, item) -> int:
     return 0
 
 
-def _mask_from_selection(layer) -> None:
+def _mask_from_selection(image, layer, scratch: Optional[_Scratch] = None) -> None:
     """Add a layer mask taken from the current selection.
 
     ``AddMaskType.SELECTION`` is what handles layer offsets for us: the mask is
@@ -1675,22 +1676,56 @@ def _mask_from_selection(layer) -> None:
     that translation, and getting it wrong on any layer not at (0, 0).
 
     A mask the layer already has -- the user's own, or the one a layer
-    copy brings along (``gimp_layer_copy`` duplicates it) -- is *applied*,
-    baked into the layer's alpha, before the new one goes on: discarding it
-    brought back every pixel the user had masked out.  The new mask is made
-    first, so a failure to make one leaves the old mask where it was.
+    copy brings along (``gimp_layer_copy`` duplicates it) -- is folded into
+    the new one, so every pixel the user masked out stays hidden.  It is
+    intersected with the selection rather than applied to the layer, because
+    GIMP refuses to apply the mask of a group or of a layer with locked
+    pixels.  A mask that is switched off hides nothing and is only replaced.
+
+    ``scratch`` is given when ``layer`` is the user's own: a failed Apply then
+    puts the old mask back (:func:`_roll_back`).  The new mask is made before
+    the old one goes, so a failure to make one leaves the layer untouched.
     """
     G = _gimp()
+    existing = layer.get_mask()
+    active = existing is not None and bool(layer.get_apply_mask())
+    if active:
+        with _undo_frozen(image):
+            _selection_select(image, SelectionOp.INTERSECT, existing)
     mask = layer.create_mask(G.AddMaskType.SELECTION)
     if mask is None:
         raise OutputError("could not create a layer mask for %r" % (layer,))
-    existing = None
-    get_mask = getattr(layer, "get_mask", None)
-    if callable(get_mask):
-        existing = get_mask()
-    if existing is not None:
-        layer.remove_mask(G.MaskApplyMode.APPLY)
+    if scratch is not None:
+        old = None
+        if existing is not None:
+            old = (_read_gray(existing, layer.get_width(), layer.get_height()),
+                   active, layer.get_edit_mask())
+        scratch.created.append(("mask", (layer, old)))
+    # The PDB reports a refusal by returning False, not by raising.
+    if existing is not None and not layer.remove_mask(G.MaskApplyMode.DISCARD):
+        raise OutputError("GIMP refused to replace the layer mask of %r" % (_name_of(layer),))
+    if not layer.add_mask(mask):
+        raise OutputError("GIMP refused to add a layer mask to %r" % (_name_of(layer),))
+
+
+def _put_back_mask(layer, old: Optional[Tuple[bytes, bool, bool]]) -> None:
+    """Undo :func:`_mask_from_selection` on the user's own layer.
+
+    ``old`` is ``(bytes, switched on, being edited)`` of the mask the layer
+    had, or ``None``.  GIMP does not take a removed mask back, so its contents
+    go into a new one.
+    """
+    G = _gimp()
+    if layer.get_mask() is not None:
+        layer.remove_mask(G.MaskApplyMode.DISCARD)
+    if old is None:
+        return
+    data, active, editing = old
+    mask = layer.create_mask(G.AddMaskType.WHITE)
+    _write_gray(mask, layer.get_width(), layer.get_height(), data)
     layer.add_mask(mask)
+    layer.set_apply_mask(active)
+    layer.set_edit_mask(editing)
 
 
 def _mode_layer_masks(image, result, instances, options, scratch, applied) -> None:
@@ -1708,11 +1743,10 @@ def _mode_layer_masks(image, result, instances, options, scratch, applied) -> No
     parent = layer.get_parent() if hasattr(layer, "get_parent") else None
     if options.duplicate_layer:
         target = _duplicate_for_mask(image, layer, name, scratch, parent=parent)
-        _mask_from_selection(target)
+        _mask_from_selection(image, target)
     else:
         target = layer
-        _mask_from_selection(target)
-        scratch.created.append(("mask", target))
+        _mask_from_selection(image, target, scratch)
     applied.layers.append(target)
     applied.names.append(name)
     applied.written = len(instances)
@@ -1737,7 +1771,7 @@ def _mode_layer_groups(image, result, instances, options, scratch, applied) -> N
         )
         dup = _duplicate_for_mask(image, layer, name, scratch, parent=group,
                                   position=len(applied.layers))
-        _mask_from_selection(dup)
+        _mask_from_selection(image, dup)
         applied.layers.append(dup)
         applied.names.append(name)
     applied.written = len(applied.layers)
@@ -2174,7 +2208,6 @@ def _roll_back(image, scratch: _Scratch, applied: AppliedResult) -> None:
         scratch.put_back_selection()
     except Exception:  # noqa: BLE001
         pass
-    G = _gimp()
     for kind, item in reversed(scratch.created):
         try:
             if kind == "layer":
@@ -2184,7 +2217,7 @@ def _roll_back(image, scratch: _Scratch, applied: AppliedResult) -> None:
             elif kind == "path":
                 _remove_path(image, item)
             elif kind == "mask":
-                item.remove_mask(G.MaskApplyMode.DISCARD)
+                _put_back_mask(*item)
         except Exception:  # noqa: BLE001
             pass
     scratch.created = []

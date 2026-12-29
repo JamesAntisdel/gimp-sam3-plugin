@@ -258,6 +258,7 @@ class FakeLayer(FakeItem):
         super().__init__(image, name, width, height)
         self.mask = None
         self.edit_mask = False
+        self.apply_mask = False
         self.has_alpha = False
 
     @staticmethod
@@ -284,12 +285,20 @@ class FakeLayer(FakeItem):
     def get_mask(self):
         return self.mask
 
+    def get_edit_mask(self):
+        return self.edit_mask
+
+    def get_apply_mask(self):
+        return self.apply_mask
+
     def remove_mask(self, mode):
+        if self.mask is None:
+            return False
         self.image.log.append(("remove_mask", self.name))
         mask, edit = self.mask, self.edit_mask
         self.mask = None
         self.edit_mask = False
-        if mask is not None and self.image._is_attached(self):
+        if self.image._is_attached(self):
             def undo():
                 self.mask, self.edit_mask = mask, edit
 
@@ -297,6 +306,7 @@ class FakeLayer(FakeItem):
                 self.mask, self.edit_mask = None, False
 
             self.image._undo_record("layer-mask-remove", undo, redo)
+        return True
 
     def create_mask(self, mask_type):
         assert mask_type == AddMaskType.SELECTION, "only SELECTION masks are used"
@@ -316,9 +326,11 @@ class FakeLayer(FakeItem):
     def add_mask(self, mask):
         """``gimp-layer-add-mask`` attaches the mask with edit-mask ON, so from
         now on the image's selected drawable is the mask, not the layer."""
+        if self.mask is not None:
+            return False
         self.mask = mask
         mask.layer = self
-        self.edit_mask = True
+        self.edit_mask = self.apply_mask = True
         self.image.log.append(("add_mask", self.name))
         if self.image._is_attached(self):
             def undo():
@@ -328,6 +340,7 @@ class FakeLayer(FakeItem):
                 self.mask, self.edit_mask = mask, True
 
             self.image._undo_record("layer-mask-add", undo, redo)
+        return True
 
 
 class FakeGroupLayer(FakeLayer):

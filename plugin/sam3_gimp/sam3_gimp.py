@@ -525,7 +525,11 @@ def _log(message):
 
 
 def _env_ready():
-    """Is the daemon environment installed?  Never raises, never blocks.
+    """Is there a daemon to use?  Never raises, never blocks.
+
+    Yes with an environment installed here, and yes with no environment when
+    the daemon comes from elsewhere: a remote one configured in Setup, or the
+    ``SAM3D_COMMAND`` override.
 
     Called during procedure *registration*, where an exception would make the
     whole plug-in disappear from the menus with only a console line to say why,
@@ -533,6 +537,10 @@ def _env_ready():
     only, and every failure answers "not ready" rather than propagating.
     """
     try:
+        launcher = _import_sibling("launcher", optional=True)
+        if launcher is not None and (
+                os.environ.get(launcher.ENV_COMMAND) or launcher.configured_remote()):
+            return True
         bootstrap = _import_sibling("bootstrap", optional=True)
         if bootstrap is None:
             return False
@@ -1820,6 +1828,17 @@ class Sam3Plugin(Gimp.PlugIn):
         # greyed out on an empty GIMP -- exactly the state of a first run, and
         # exactly when the user is told to "open Setup".
         procedure.set_sensitivity_mask(_always_sensitive())
+        # GIMP refuses an <Image> menu path to a procedure whose first argument
+        # is not the run mode.  ImageProcedure declares one by itself; a plain
+        # Procedure has to ask.
+        procedure.add_enum_argument(
+            "run-mode",
+            "Run mode",
+            "The run mode",
+            Gimp.RunMode,
+            Gimp.RunMode.INTERACTIVE,
+            GObject.ParamFlags.READWRITE,
+        )
         # The label reports state, so "not installed yet" is visible in the menu
         # rather than something you discover by pressing Segment.  Guarded: an
         # exception during registration would remove the plug-in entirely.
