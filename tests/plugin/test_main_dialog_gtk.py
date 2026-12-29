@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 import threading
 import time
 import types
@@ -100,6 +101,7 @@ class _FakeClient:
         self.upload_gate = None       # an Event an upload waits on
         self.prompt_gates = {}        # text -> Event the prompt waits on
         self.prompt_errors = {}       # text -> [exception to raise, once each]
+        self.point_errors = []        # the same, for point prompts
         self.hello_answer = None      # what GET /hello answers, when not _Hello()
 
     def _check(self, what):
@@ -132,6 +134,8 @@ class _FakeClient:
         gate = self.prompt_gates.pop(text, None)
         if gate is not None:
             gate.wait(5.0)
+            if not self.alive:
+                raise self._C.DaemonDied("connection reset")
         errors = self.prompt_errors.get(text)
         if errors:
             raise errors.pop(0)
@@ -142,6 +146,8 @@ class _FakeClient:
         self._log.append("box:%s" % (list(box) if box else None))
         self._log.append("points:%d multimask:%s max:%s" % (
             len(list(points or [])), kw.get("multimask"), kw.get("max_instances")))
+        if self.point_errors:
+            raise self.point_errors.pop(0)
         return _frame(request_id, image_id) if self.frames else _Result(request_id, image_id)
 
     def delete_image(self, image_id):
@@ -1024,3 +1030,321 @@ def test_the_keepalive_brings_the_device_line_up_to_date(harness):
     dlg._keepalive()
     assert _wait(lambda: "cuda:0" in dlg._progress.get_text()), dlg._progress.get_text()
     assert isinstance(dlg._hello, _CudaHello)
+
+
+# --------------------------------------------------------------------------- #
+# a daemon that does not start
+# --------------------------------------------------------------------------- #
+def test_a_start_error_outlives_the_launchers_last_event(harness, monkeypatch):
+    """The launcher reports "child exited" just before it raises; both are
+    queued together, and the error must be what stays on the status line."""
+    md, dlg, clients, log = harness
+
+    def failing(on_event=None, **kw):
+        on_event("spawn", "child exited with status 1")
+        raise md.launcher_mod.SpawnError("the environment is broken")
+
+    monkeypatch.setattr(md.launcher_mod, "find_or_spawn", failing)
+    dlg._client = None
+    dlg._start_session()
+    time.sleep(0.3)                  # the GTK loop is busy while both arrive
+    assert _wait_for_status(dlg, "the environment is broken"), dlg._status.get_text()
+    _pump(0.3)
+    assert "the environment is broken" in dlg._status.get_text()
+    assert "Open Setup / Doctor" in dlg._status.get_text()
+
+
+def test_a_start_error_with_a_log_does_not_grow_the_window(harness, monkeypatch):
+    md, dlg, clients, log = harness
+    tail = "\n".join("  File \"torch/x%d.py\", line 1" % n for n in range(40)) + "\nDLL load failed"
+
+    def failing(**kw):
+        raise md.launcher_mod.DaemonStartTimeout("sam3gimpd exited immediately", tail)
+
+    monkeypatch.setattr(md.launcher_mod, "find_or_spawn", failing)
+    before = dlg.get_preferred_height()[0]
+    dlg._client = None
+    dlg._start_session()
+    assert _wait_for_status(dlg, "exited immediately"), dlg._status.get_text()
+    assert dlg.get_preferred_height()[0] <= before + 40, "the log is in the window's height"
+    tip = dlg._status.get_tooltip_text()
+    assert "exited immediately" in tip and "DLL load failed" in tip
+    assert len(tip.splitlines()) < 20
+
+
+# --------------------------------------------------------------------------- #
+# the replay asks what was asked
+# --------------------------------------------------------------------------- #
+def _lose_the_daemon(C, client, how):
+    if how == "dead":
+        client.kill()
+    else:
+        client.point_errors.append(C.ApiError("image_not_found", "no such image", status=404))
+
+
+@pytest.mark.parametrize("how", ["dead", "evicted"])
+@pytest.mark.parametrize("prompt", ["click", "box"])
+def test_a_first_point_prompt_survives_a_reconnect(harness, prompt, how):
+    """With no result yet the new upload starts the canvas afresh, and the
+    prompt to repeat was read back from it: nothing was left to repeat."""
+    import client as C
+    md, dlg, clients, log = harness
+    if dlg._canvas is None:
+        pytest.skip("no canvas")
+    _lose_the_daemon(C, clients[0], how)
+    if prompt == "click":
+        dlg._canvas.add_point(3.0, 3.0, 1)
+        asked = ["box:None", "points:1 multimask:True max:3"]
+    else:
+        dlg._on_canvas_box(None, 1.0, 1.0, 7.0, 7.0)
+        asked = ["box:[1.0, 1.0, 7.0, 7.0]", "points:0 multimask:False max:1"]
+    assert _wait_for_status(dlg, "instance(s)"), dlg._status.get_text()
+    assert log.count("run_points") == 2 and log[-2:] == asked, log
+    assert dlg._canvas.points == ([(3.0, 3.0, 1)] if prompt == "click" else [])
+    assert dlg._canvas.boxes == ([] if prompt == "click" else [(1.0, 1.0, 7.0, 7.0, 1)])
+    assert not dlg._retrying and not dlg._recovering and dlg._last_action is None
+
+
+def _slow_restart(md, monkeypatch):
+    """Hold the next find_or_spawn until the returned event is set."""
+    gate, orig = threading.Event(), md.launcher_mod.find_or_spawn
+
+    def slow(**kw):
+        gate.wait(5.0)
+        return orig(**kw)
+
+    monkeypatch.setattr(md.launcher_mod, "find_or_spawn", slow)
+    return gate
+
+
+@pytest.mark.parametrize("how", ["button", "escape"])
+def test_points_cleared_while_reconnecting_are_not_asked_again(harness, monkeypatch, how):
+    md, dlg, clients, log = harness
+    if dlg._canvas is None:
+        pytest.skip("no canvas")
+    gate = _slow_restart(md, monkeypatch)
+    clients[0].kill()
+    dlg._canvas.add_point(3.0, 3.0, 1)
+    assert _wait(lambda: dlg._recovering)
+    if how == "button":
+        dlg._clear_points()
+    else:
+        dlg._canvas.clear_points()
+    gate.set()
+    assert _wait_for_status(dlg, "Ready"), dlg._status.get_text()
+    _pump(0.3)
+    assert log.count("run_points") == 1
+    assert "repeating" not in dlg._status.get_text()
+    assert not dlg._retrying and dlg._last_action is None
+
+
+@pytest.mark.parametrize("typed", ["yel", ""])
+def test_a_replay_repeats_the_phrase_that_failed(harness, monkeypatch, typed):
+    md, dlg, clients, log = harness
+    gate = _slow_restart(md, monkeypatch)
+    clients[0].kill()
+    dlg._prompt_entry.set_text("red car")
+    dlg._segment_text()
+    assert _wait(lambda: dlg._recovering)
+    dlg._prompt_entry.set_text(typed)            # half of the next phrase
+    gate.set()
+    assert _wait_for_status(dlg, "instance(s)"), dlg._status.get_text()
+    assert [w for w in log if w.startswith("run_text")] == ["run_text:red car"] * 2
+    assert dlg._prompt_entry.get_text() == typed
+    assert typed not in dlg._load_prompt_history()
+    assert dlg._result_text == "red car" and not dlg._retrying
+
+
+def test_the_newest_prompt_runs_after_a_reconnect(harness, monkeypatch):
+    md, dlg, clients, log = harness
+    gate = _slow_restart(md, monkeypatch)
+    clients[0].kill()
+    for phrase in ("red car", "yellow bus"):
+        dlg._prompt_entry.set_text(phrase)
+        dlg._segment_text()
+        assert _wait(lambda: dlg._recovering)
+    gate.set()
+    assert _wait_for_status(dlg, "instance(s)"), dlg._status.get_text()
+    assert [w for w in log if w.startswith("run_text")] == [
+        "run_text:red car", "run_text:yellow bus"]
+
+
+def test_points_are_not_repeated_on_pixels_of_another_size(harness, monkeypatch):
+    md, dlg, clients, log = harness
+    if dlg._canvas is None:
+        pytest.skip("no canvas")
+    geometry = types.SimpleNamespace(width=16, height=8, source_width=16, source_height=8)
+    monkeypatch.setattr(md.MainDialog, "_read_pixels", lambda self: types.SimpleNamespace(
+        pixels=bytes(16 * 8 * 3), geometry=geometry))
+    clients[0].kill()
+    dlg._canvas.add_point(3.0, 3.0, 1)
+    assert _wait(lambda: len(clients) == 2 and dlg._accepted is not None)
+    _pump(0.3)
+    assert log.count("run_points") == 1 and dlg._canvas.points == []
+    assert not dlg._retrying and dlg._last_action is None
+
+
+# --------------------------------------------------------------------------- #
+# Setup and the daemon
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def setup_window(harness, monkeypatch):
+    """Opens a stand-in for Setup: ``open(during)`` runs ``during`` where the
+    real window's nested main loop would, and ``alive`` is its worker."""
+    md, dlg, clients, log = harness
+    state = types.SimpleNamespace(alive=False)
+
+    def open_setup(during=lambda: None):
+        window = types.SimpleNamespace(run=during, destroy=lambda: None,
+                                       worker_alive=lambda: state.alive)
+        monkeypatch.setattr(md, "_optional", lambda name: types.SimpleNamespace(
+            SetupDialog=lambda parent, page: window))
+        dlg._open_setup()
+
+    state.open = open_setup
+    return state
+
+
+@pytest.mark.parametrize("noticed_by", ["prompt", "keepalive", "both"])
+def test_no_daemon_is_started_while_setup_is_open(harness, setup_window, noticed_by):
+    """Setup stops the daemon to rebuild its environment; a prompt or a
+    keepalive that finds it gone must not start one from the half-built one."""
+    md, dlg, clients, log = harness
+    gate = threading.Event()
+    prompted = noticed_by != "keepalive"
+    if prompted:
+        clients[0].prompt_gates["guitar"] = gate
+        dlg._prompt_entry.set_text("guitar")
+        dlg._segment_text()
+    _pump(0.1)
+
+    def during():
+        clients[0].kill()                 # Setup stops the daemon
+        if noticed_by != "prompt":
+            client = dlg._client
+            dlg._worker.submit(client.hello, lambda hello, error: dlg._on_keepalive(
+                hello, error, None if not prompted else "r-older", client))
+            _pump(0.3)
+        gate.set()
+        _pump(0.3)
+        dlg._keepalive()
+        _pump(0.3)
+        assert len(clients) == 1, "a daemon was started under Setup"
+
+    setup_window.open(during)
+    assert _wait(lambda: len(clients) == 2 and dlg._accepted is not None and not dlg._worker.busy)
+    _pump(0.5)
+    assert len(clients) == 2, "reconnected more than once"
+    assert log.count("run_text:guitar") == (2 if prompted else 0), log
+    if prompted:
+        assert "instance(s)" in dlg._status.get_text()
+
+
+def test_no_daemon_is_started_while_setups_worker_is_stopping(harness, setup_window):
+    md, dlg, clients, log = harness
+    setup_window.alive = True
+    setup_window.open(clients[0].kill)
+    dlg._prompt_entry.set_text("guitar")
+    dlg._segment_text()
+    _pump(0.6)
+    assert len(clients) == 1, "a daemon was started from an environment still being changed"
+    # Opened and closed again while the first one's worker is still stopping.
+    setup_window.open(lambda: _pump(0.4))
+    assert len(clients) == 1
+    setup_window.alive = False
+    assert _wait_for_status(dlg, "instance(s)"), dlg._status.get_text()
+    _pump(0.5)
+    assert len(clients) == 2 and log.count("run_text:guitar") == 2
+
+
+def test_a_worker_ending_under_a_reopened_setup_starts_nothing(harness, setup_window):
+    md, dlg, clients, log = harness
+    setup_window.alive = True
+    setup_window.open(clients[0].kill)
+    dlg._client = None
+
+    def during():
+        setup_window.alive = False
+        _pump(0.6)
+        assert len(clients) == 1, "Setup is open again"
+
+    setup_window.open(during)
+    assert _wait(lambda: len(clients) == 2 and dlg._accepted is not None)
+
+
+def test_a_launch_under_way_starts_no_daemon_once_setup_is_open(harness, setup_window,
+                                                                monkeypatch):
+    """The launcher itself, not a stand-in: opening Setup during a launch
+    stops it short of starting the process."""
+    import importlib.util
+    md, dlg, clients, log = harness
+    spec = importlib.util.spec_from_file_location("launcher_unpatched", md.launcher_mod.__file__)
+    launcher = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, launcher)
+    spec.loader.exec_module(launcher)
+    gate, spawned = threading.Event(), []
+
+    def spawn(argv, *a, **k):
+        spawned.append(argv)
+        raise launcher.SpawnError("spawned")
+
+    monkeypatch.setattr(launcher, "ensure_layout", lambda: gate.wait(5.0))
+    monkeypatch.setattr(launcher, "spawn_daemon", spawn)
+    monkeypatch.setattr(md.launcher_mod, "find_or_spawn", launcher.find_or_spawn)
+    dlg._client = None
+    dlg._start_session()
+    _pump(0.2)
+
+    def during():
+        gate.set()
+        _pump(0.5)
+        assert spawned == [], "a daemon was started under Setup"
+
+    setup_window.open(during)
+    assert _wait_for_status(dlg, "SpawnError"), dlg._status.get_text()
+    _pump(0.3)
+    assert len(spawned) == 1
+
+
+def test_a_start_from_before_setup_is_made_once_more_if_it_fails(harness, setup_window,
+                                                                 monkeypatch):
+    md, dlg, clients, log = harness
+    gate, orig, calls = threading.Event(), md.launcher_mod.find_or_spawn, []
+
+    def first_fails(**kw):
+        calls.append(1)
+        if len(calls) == 1:
+            gate.wait(5.0)
+            raise md.launcher_mod.SpawnError("no environment")
+        return orig(**kw)
+
+    monkeypatch.setattr(md.launcher_mod, "find_or_spawn", first_fails)
+    dlg._client = None
+    dlg._start_session()
+    setup_window.open()                      # Setup installs the environment
+    gate.set()
+    assert _wait(lambda: dlg._client is not None), dlg._status.get_text()
+    _pump(0.3)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_the_device_line_is_current_after_setup(harness, setup_window, monkeypatch, stopped):
+    """README: the window says DAEMON OUT OF DATE until the daemon is updated."""
+    md, dlg, clients, log = harness
+
+    class _Old(_Hello):
+        build = "deadbeef"
+
+    monkeypatch.setattr(md.bootstrap, "bundled_daemon_build", lambda: "0badf00d")
+    dlg._bundled_build = None
+    dlg._hello = _Old()
+    dlg._update_device_line()
+    assert "OUT OF DATE" in dlg._progress.get_text()
+    hellos = log.count("hello")
+    setup_window.open(clients[0].kill if stopped else lambda: None)
+    assert _wait(lambda: "OUT OF DATE" not in dlg._progress.get_text()
+                 and dlg._accepted is not None), dlg._progress.get_text()
+    _pump(0.3)
+    assert len(clients) == (2 if stopped else 1)
+    assert log.count("hello") == hellos + 1
