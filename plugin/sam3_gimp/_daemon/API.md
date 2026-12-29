@@ -464,15 +464,12 @@ Rules:
   as `canvas_from_image: {scale_x, scale_y, offset_x, offset_y}`, on both
   `POST /images` and every result header.
 * **Clients MUST use the reported transform and MUST NOT hardcode it.** The
-  reference policy is the **identity**: masks are post-processed with
-  `target_sizes` equal to the uploaded image (the reference example's
-  `original_sizes`), so `Sam3Processor` undoes its own resize and padding and
-  the canvas *is* the uploaded image.
-  This replaced an "anisotropic squash onto 1008×1008" policy that the
-  processor never actually performed — SAM 3 resizes preserving aspect ratio
-  and pads — so on any non-square image every mask came back stretched and
-  landed beside its object. A client that hardcodes either policy will
-  misplace masks the moment it changes again.
+  reference policy is the **identity**. SAM 3 squashes the upload onto a
+  1008×1008 square, whatever its aspect ratio and with no padding, and the
+  daemon resizes each mask from the model's square straight back to the
+  upload's width and height, so the canvas *is* the uploaded image. A client
+  that hardcodes the identity will misplace masks the moment the policy
+  changes.
 * Mapping from original-image to uploaded-image is the **client's** business —
   the client chose the downscale factor. The daemon never sees the original size
   unless the client passes the optional `X-Source-Width` / `X-Source-Height`
@@ -668,7 +665,7 @@ Content-Type: application/json
 | Field | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `request_id` | string | **yes** | — | client-generated, 1–64 chars of `[A-Za-z0-9._:-]`. Echoed everywhere. See §10. |
-| `text` | string | **yes** | — | 1–512 chars. SAM 3 wants a *simple noun phrase* (`"red car"`), not a relational description (`"the car on the left"`). The daemon does not rewrite it. |
+| `text` | string | **yes** | — | 1–512 chars, and no longer than the model's text encoder reads: 32 tokens, two of them its start and end markers (a token is a word or part of one). The tokens can only be counted with the model loaded, so a longer text is accepted and its *job* fails with `bad_request`. SAM 3 wants a *simple noun phrase* (`"red car"`), not a relational description (`"the car on the left"`). The daemon does not rewrite it. |
 | `score_threshold` | float | no | `0.02` | `[0.0, 1.0]`. Deliberately low: the client filters locally with a slider, so a round trip per slider tick is unnecessary. This value is a **hard ceiling** on what that slider can reveal -- anything below it is dropped here and never reaches the client -- so it sits well under any sensible user-facing default. |
 | `max_instances` | int | no | `64` | `[1, 256]`; the daemon keeps the highest-scoring N and sets `truncated: true` in the result header if it dropped any. |
 | `boxes` | array | no | `[]` | Exemplar boxes in **uploaded-image** coordinates, `[x0, y0, x1, y1]` finite floats, half-open, `x1 > x0`, `y1 > y0`, clipped to the image (one that misses it is `400 bad_request`, §5). `label` is the integer `1` (positive, the default) or `0` (negative); anything else is `400 bad_request`. Requires the `exemplar_boxes` capability; otherwise ignored and reported in `result.prompt.ignored` as `"boxes"`. A negative box is used only when the processor accepts box labels -- sent unlabelled it would be read as positive and select exactly what was excluded -- and is otherwise dropped and reported as `"boxes:label=0"`. The capability is confirmed on the first text prompt, so `/hello` may drop it after that if the processor takes no boxes. |
@@ -1457,8 +1454,9 @@ developed on a machine with no GPU and no weights. A stub daemon is a fully
 conforming implementation of this document. Specifically:
 
 * It imports **no torch, no transformers, no numpy** — ever, on any code path.
-* `GET /hello` reports `engine_mode: "stub"`, `device: "stub"`, and the same
-  `capabilities` list a real engine would.
+* `GET /hello` reports `engine_mode: "stub"`, `device: "stub"`, and
+  `capabilities: ["pcs", "pvs"]`. It has no `exemplar_boxes`: boxes sent with a
+  text prompt are accepted and reported in `result.prompt.ignored`.
 * Results are **deterministic**: the same `(image_id, prompt)` yields byte-identical
   frames. Geometry is derived from a hash of the prompt text (PCS) or from the
   supplied points/box (PVS), so different prompts give visibly different blobs.
@@ -1483,6 +1481,7 @@ Every protocol test in `tests/daemon/` runs against the stub.
 | upload body | `1008 × 1008 × 3 = 3 048 192` bytes | `413 payload_too_large` |
 | JSON body | 256 KiB | `413 payload_too_large` |
 | `text` | 512 characters | `400 bad_request` |
+| `text`, in tokens | 32, start and end markers included (the model's own limit) | job error `bad_request` |
 | `points` | 64 | `400 bad_request` |
 | `boxes` | 16 | `400 bad_request` |
 | `request_id` | 64 chars, `[A-Za-z0-9._:-]` | `400 bad_request` |

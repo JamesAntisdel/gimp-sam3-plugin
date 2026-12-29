@@ -23,7 +23,7 @@ single fact is the entire performance argument for running a persistent daemon
 (``DESIGN.md`` §1), so the caching path here is explicit rather than incidental:
 :meth:`PcsEngine.encode_image` fills ``EncodedImage.parts["pcs"]`` and
 :meth:`PcsEngine.prompt_text` hands it back to the forward pass as
-``vision_embeds``, with the processor called on the text alone -- ``forward``
+``vision_embeds``, with the processor called without the image -- ``forward``
 rejects ``pixel_values`` and ``vision_embeds`` together.  If the model will not
 take the encoding, the prompt degrades to a full (correct, just slower)
 forward pass from pixels and ``EngineInfo.detail`` says so, so a regression
@@ -39,7 +39,9 @@ than a binarised mask so the threshold slider does too.
 module takes the same rows from the raw logits instead (see
 :meth:`PcsEngine._mask_renderer`), and otherwise reports
 ``soft_masks: false``.  Only the rows that can reach the wire -- the best
-``max_instances`` at or above the threshold -- are upsampled to the canvas.
+``max_instances`` at or above the threshold -- are upsampled to the canvas, and
+``target_sizes`` is left out so that the processor does not upsample every
+instance it keeps, which at a low threshold is gigabytes.
 
 Nothing here is imported unless a real inference is actually requested: torch,
 transformers and numpy all load inside methods.
@@ -121,6 +123,9 @@ class PcsEngine(BaseEngine):
         #: ``None`` until the processor class or instance has been inspected.
         self._exemplar_boxes: Optional[bool] = None
         self._exemplar_box_labels: Optional[bool] = None
+        #: Does it take the image's size in place of the image, as it must for
+        #: boxes to be used with a cached encoding?
+        self._takes_original_sizes = False
 
     # -- introspection ----------------------------------------------------- #
     @property
@@ -201,6 +206,7 @@ class PcsEngine(BaseEngine):
         # Labels must be taken by name: a processor that swallowed them in
         # **kwargs would read a negative box as a positive one.
         self._exemplar_box_labels = accepts_kwarg(call, "input_boxes_labels", explicit=True)
+        self._takes_original_sizes = accepts_kwarg(call, "original_sizes", explicit=True)
 
     def _learn_box_support_from_class(self) -> None:
         """Inspect ``Sam3Processor.__call__`` once the probe has imported
@@ -302,6 +308,28 @@ class PcsEngine(BaseEngine):
         return part
 
     # -- prompt ------------------------------------------------------------ #
+    def _check_token_count(self, text: str, rep: ProgressReporter) -> None:
+        """Refuse text longer than the text encoder reads, loading the model if
+        need be.
+
+        ``Sam3Processor`` pads the text to the limit but does not truncate it,
+        and the model raises only once the image has been encoded.
+        """
+        if not self.mgr.is_loaded(self.HALF):
+            rep.stage(Stage.LOADING_MODEL, 0.02)
+        model, processor = self.mgr.load(self.HALF)
+        tokenizer = getattr(processor, "tokenizer", None)
+        config = getattr(getattr(model, "config", None), "text_config", None)
+        limit = getattr(config, "max_position_embeddings", None)
+        if tokenizer is None or limit is None:
+            return
+        count = len(tokenizer(text)["input_ids"])
+        if count > int(limit):
+            raise ApiError(ErrorCode.BAD_REQUEST,
+                           "the text prompt is too long for SAM 3: %d tokens, limit is %d; "
+                           "use a short noun phrase" % (count, limit),
+                           {"tokens": count, "max_tokens": int(limit)})
+
     def prompt_text(self, encoded: EncodedImage, prompt: TextPrompt,
                     progress: Optional[ProgressFn] = None) -> PromptResult:
         started = time.time()
@@ -319,6 +347,7 @@ class PcsEngine(BaseEngine):
                            % (len(prompt.boxes), Limits.MAX_BOXES), {})
 
         self.mgr.ensure_available()
+        self._check_token_count(text, rep)
         self.ensure_encoded(encoded, rep)
         rep.stage(Stage.PROMPTING, 0.0)
 
@@ -329,10 +358,9 @@ class PcsEngine(BaseEngine):
         threshold = float(prompt.score_threshold)
         limit = min(int(prompt.max_instances), Limits.MAX_INSTANCES)
 
-        def _pixel_inputs(processor: Any, boxes: Optional[List[Any]],
-                          labels: Optional[List[Any]]) -> Dict[str, Any]:
-            proc_kwargs: Dict[str, Any] = {"images": arr, "text": text,
-                                           "return_tensors": "pt"}
+        def _inputs(processor: Any, boxes: Optional[List[Any]],
+                    labels: Optional[List[Any]], **source: Any) -> Dict[str, Any]:
+            proc_kwargs: Dict[str, Any] = dict(source, text=text, return_tensors="pt")
             if boxes is not None:
                 proc_kwargs["input_boxes"] = boxes
                 if labels is not None:
@@ -346,17 +374,19 @@ class PcsEngine(BaseEngine):
             boxes, labels, ignored = self._exemplar_payload(prompt)
             vision = self._encoding_for(encoded, model, processor).get("vision")
             # Reuse the encoding only when it can be the *sole* vision source.
-            # Exemplar boxes are handed to the processor together with the
-            # image in the reference example, so that path re-encodes.
-            use_cache = (vision is not None and boxes is None
-                         and self._vision_cache_works is not False)
+            # The processor scales exemplar boxes by the image's size, so with
+            # boxes it needs either that size or the image itself.
+            use_cache = (vision is not None and self._vision_cache_works is not False
+                         and (boxes is None or self._takes_original_sizes))
             if use_cache:
-                text_inputs = move_inputs(processor(text=text, return_tensors="pt"),
-                                          self.mgr.device, self._torch_dtype())
-                forward_kwargs = forward_kwargs_for(text_inputs, vision_embeds=vision,
-                                                    name=VISION_CACHE_KWARG)
+                source = {} if boxes is None else {
+                    "original_sizes": [[encoded.image.height, encoded.image.width]]}
+                forward_kwargs = forward_kwargs_for(
+                    _inputs(processor, boxes, labels, **source),
+                    vision_embeds=vision, name=VISION_CACHE_KWARG)
             else:
-                forward_kwargs = forward_kwargs_for(_pixel_inputs(processor, boxes, labels))
+                forward_kwargs = forward_kwargs_for(
+                    _inputs(processor, boxes, labels, images=arr))
             rep.stage(Stage.PROMPTING, 0.5)
             with torch.inference_mode():
                 try:
@@ -371,22 +401,27 @@ class PcsEngine(BaseEngine):
                     # tells which.  If it fails as well, the error is the
                     # request's and propagates with reuse left as it was; if
                     # it works, the cache was the problem -- stop reusing it.
-                    outputs = model(**forward_kwargs_for(_pixel_inputs(processor, boxes,
-                                                                       labels)))
+                    outputs = model(**forward_kwargs_for(
+                        _inputs(processor, boxes, labels, images=arr)))
                     self._warn("vision-feature reuse failed (%s); re-encoded from pixels, "
                                "and will from now on", exc)
                     self._vision_cache_works = False
             rep.stage(Stage.DECODING, 0.0)
-            results = call_with_supported_kwargs(
-                processor.post_process_instance_segmentation,
-                {"threshold": threshold,
-                 "mask_threshold": 0.5,
-                 "target_sizes": [(int(canvas.height), int(canvas.width))]},
-                outputs)
+
+            def _post_process(**sizes: Any) -> Dict[str, Any]:
+                return _first_result(call_with_supported_kwargs(
+                    processor.post_process_instance_segmentation,
+                    dict(sizes, threshold=threshold, mask_threshold=0.5), outputs))
+
+            def _canvas_masks() -> Any:
+                size = (int(canvas.height), int(canvas.width))
+                return _post_process(target_sizes=[size])["masks"]
+
+            result = _post_process()
             rep.stage(Stage.DECODING, 0.5)
             # Inside run(), so that NaN masks or scores get the float32 retry.
-            return (self._instances_from_results(outputs, results, canvas, text, threshold,
-                                                 limit),
+            return (self._instances_from_result(outputs, result, canvas, text, threshold,
+                                                limit, _canvas_masks),
                     ignored)
 
         try:
@@ -425,10 +460,14 @@ class PcsEngine(BaseEngine):
                        {"half": self.HALF})
 
     # -- result extraction ------------------------------------------------- #
-    def _instances_from_results(self, outputs: Any, results: Any, canvas: Size,
-                                label: str, threshold: float,
-                                max_instances: Optional[int] = None) -> List[CanvasMask]:
+    def _instances_from_result(self, outputs: Any, result: Dict[str, Any], canvas: Size,
+                               label: str, threshold: float, max_instances: int,
+                               canvas_masks: Callable[[], Any]) -> List[CanvasMask]:
         """``post_process_instance_segmentation`` output -> soft canvas masks.
+
+        ``result`` holds masks at the model's own size; ``canvas_masks()`` asks
+        the processor for them at the canvas size, and is called only when
+        soft masks cannot be had.
 
         Only what can reach the wire is upsampled.  A ``score_threshold`` of 0
         keeps ~200 queries, and every one of them at 1008x1008 in float32,
@@ -445,27 +484,24 @@ class PcsEngine(BaseEngine):
         """
         import torch  # noqa: PLC0415
 
-        first = results[0] if isinstance(results, (list, tuple)) and results else results
-        if not isinstance(first, dict):
-            first = {k: getattr(first, k) for k in ("masks", "boxes", "scores")
-                     if hasattr(first, k)}
-        masks = first.get("masks")
-        scores = first.get("scores")
+        masks = result.get("masks")
+        scores = result.get("scores")
         if masks is None or scores is None:
             raise inference_failed(
                 "post_process_instance_segmentation returned no masks/scores",
-                {"keys": sorted(first.keys())})
+                {"keys": sorted(result.keys())})
 
         score_list = [float(s) for s in torch.as_tensor(scores).reshape(-1).tolist()]
         require_finite(score_list, "PCS scores")
         if len(score_list) == 0:
             return []
 
-        render, count, state = self._mask_renderer(outputs, masks, canvas, threshold)
+        render, count, state = self._mask_renderer(outputs, masks, canvas, threshold,
+                                                   canvas_masks)
         values = [clamp_score(score) for score in score_list[:count]]
         order = sorted((i for i, v in enumerate(values) if v >= float(threshold)),
                        key=lambda i: values[i], reverse=True)
-        want = len(order) if max_instances is None else max(0, int(max_instances)) + 1
+        want = max(0, int(max_instances)) + 1
         out: List[CanvasMask] = []
         done = 0
         while done < len(order) and len(out) < want:
@@ -483,7 +519,8 @@ class PcsEngine(BaseEngine):
             self._soft_masks = was_soft
         return out
 
-    def _mask_renderer(self, outputs: Any, masks: Any, canvas: Size, threshold: float
+    def _mask_renderer(self, outputs: Any, masks: Any, canvas: Size, threshold: float,
+                       canvas_masks: Callable[[], Any]
                        ) -> Tuple[Callable[[List[int]], List[Any]], int, Dict[str, bool]]:
         """``(render, count, state)`` for the instances the processor kept.
 
@@ -503,22 +540,28 @@ class PcsEngine(BaseEngine):
         threshold`` compared in the scores' own dtype, query order preserved --
         so the same rows of the raw logits can be taken, sigmoided and
         resampled instead.  If the counts still disagree the binarised masks
-        are used and the disagreement is logged, never a misaligned soft mask.
+        of ``canvas_masks()`` are used -- at the canvas size, because resizing
+        a mask after it is binarised gives a blocky one -- and the
+        disagreement is logged, never a misaligned soft mask.
         A non-finite score or logit is not a disagreement but a numerical
         failure, and propagates as one.
         """
         import torch  # noqa: PLC0415
 
-        tensor = masks if isinstance(masks, torch.Tensor) else torch.as_tensor(masks)
-        # Rows are taken by instance below, so make it (N, H, W) first, from
-        # the shapes logits_to_canvas_masks accepts: (H, W), (N, 1, H, W) and
-        # (1, N, H, W).
-        if tensor.dim() == 2:
-            tensor = tensor[None]
-        elif tensor.dim() == 4 and tensor.shape[1] == 1:
-            tensor = tensor[:, 0]
-        elif tensor.dim() == 4 and tensor.shape[0] == 1:
-            tensor = tensor[0]
+        def _by_instance(value: Any) -> Any:
+            # Rows are taken by instance below, so make it (N, H, W) first,
+            # from the shapes logits_to_canvas_masks accepts: (H, W),
+            # (N, 1, H, W) and (1, N, H, W).
+            t = value if isinstance(value, torch.Tensor) else torch.as_tensor(value)
+            if t.dim() == 2:
+                return t[None]
+            if t.dim() == 4 and t.shape[1] == 1:
+                return t[:, 0]
+            if t.dim() == 4 and t.shape[0] == 1:
+                return t[0]
+            return t
+
+        tensor = _by_instance(masks)
         n_kept = int(tensor.shape[0]) if tensor.dim() else 0
         state = {"soft": True}
 
@@ -534,8 +577,12 @@ class PcsEngine(BaseEngine):
                 tensor[_index(rows, tensor.device)], canvas,
                 already_probabilities=probabilities)), n_kept, state
 
+        full: List[Any] = []
+
         def _binarised(rows: List[int]) -> List[Any]:
-            return masks_to_canvas_masks(tensor[_index(rows, tensor.device)], canvas)[0]
+            if not full:
+                full.append(_by_instance(canvas_masks()))
+            return masks_to_canvas_masks(full[0][_index(rows, full[0].device)], canvas)[0]
 
         logits = None
         for attr in _MASK_LOGIT_ATTRS:
@@ -640,6 +687,15 @@ class PcsEngine(BaseEngine):
                 self._log.warning(msg, *args)
             except Exception:
                 pass
+
+
+def _first_result(results: Any) -> Dict[str, Any]:
+    """The one image's entry of what ``post_process_instance_segmentation``
+    returned, as a dict."""
+    first = results[0] if isinstance(results, (list, tuple)) and results else results
+    if isinstance(first, dict):
+        return first
+    return {k: getattr(first, k) for k in ("masks", "boxes", "scores") if hasattr(first, k)}
 
 
 def _tensor_bytes(obj: Any) -> int:

@@ -483,14 +483,11 @@ def default_canvas_for(image: Size, side: int = DEFAULT_CANVAS_SIDE
                        ) -> Tuple[Size, CanvasTransform]:
     """Masks are returned in uploaded-image space, so the canvas is the image.
 
-    SAM 3 resizes preserving aspect ratio and pads, so squashing the image onto
-    a ``side`` square -- a 900x600 upload at scale (1.12, 1.68) -- would bring
-    every mask back stretched, beside its object rather than on it (square
-    images hide this, because there the two scales agree).  Rather than model
-    the letterbox, the engines ask ``post_process_instance_segmentation`` for
-    ``target_sizes`` equal to the uploaded image -- exactly the reference
-    example's ``original_sizes`` -- so it undoes resize and padding itself.
-    The canvas is then the image and this transform is the identity.
+    SAM 3 squashes the image onto a square, whatever its aspect ratio and with
+    no padding, so the model's square mask covers exactly the image.  The
+    engines resize each mask from that square straight to the image's own width
+    and height, which undoes the squash.  The canvas is then the image and this
+    transform is the identity.
 
     ``side`` is kept in the signature for callers reporting a nominal working
     resolution; it does not determine the geometry.
@@ -1013,12 +1010,15 @@ def clamp_score(value: float) -> float:
     return 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
 
 
-def move_inputs(inputs: Any, device: str, dtype: Any = None) -> Dict[str, Any]:
+def move_inputs(inputs: Any, device: str, dtype: Any = None,
+                float32: Sequence[str] = ()) -> Dict[str, Any]:
     """Move a processor's ``BatchFeature`` onto the device.
 
     Floating tensors are cast to the model dtype; integer tensors (input ids,
     point labels, attention masks) are left alone, because casting them to
-    bf16 is a classic and very confusing source of garbage output.
+    bf16 is a classic and very confusing source of garbage output.  Tensors
+    named in ``float32`` keep that precision: pixel coordinates need it, since
+    bf16 has 8 significant bits and steps by 4 px from 512 up.
 
     A floating prompt tensor -- the processor's ``input_*`` points and boxes
     -- that is not finite *after* the cast is refused with ``bad_request``:
@@ -1035,14 +1035,15 @@ def move_inputs(inputs: Any, device: str, dtype: Any = None) -> Dict[str, Any]:
     for key, value in items:
         if isinstance(value, torch.Tensor):
             value = value.to(device)
-            if dtype is not None and value.is_floating_point():
-                value = value.to(dtype)
-            if (str(key).startswith("input_") and value.is_floating_point()
-                    and not bool(torch.isfinite(value).all())):
-                raise ApiError(ErrorCode.BAD_REQUEST,
-                               "%s holds a coordinate that is out of range for the "
-                               "model (not finite in %s)" % (key, dtype or value.dtype),
-                               {"field": str(key)})
+            if value.is_floating_point():
+                cast = value if dtype is None else value.to(dtype)
+                if (str(key).startswith("input_")
+                        and not bool(torch.isfinite(cast).all())):
+                    raise ApiError(ErrorCode.BAD_REQUEST,
+                                   "%s holds a coordinate that is out of range for the "
+                                   "model (not finite in %s)" % (key, cast.dtype),
+                                   {"field": str(key)})
+                value = value.to(torch.float32) if key in float32 else cast
         out[key] = value
     return out
 

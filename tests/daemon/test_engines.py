@@ -284,7 +284,7 @@ def _make_fake_torch(np):
             return bool(self.data)
 
         def __float__(self):
-            return float(self.data)
+            return float(self.data.item())
 
         def __len__(self):
             return len(self.data)
@@ -333,7 +333,8 @@ def fake_torch(monkeypatch):
     np = pytest.importorskip("numpy")
     monkeypatch.setattr(modelmgr, "_PROBE",
                         modelmgr.TorchProbe(available=True, version="0.0-fake",
-                                            transformers_available=True))
+                                            transformers_available=True,
+                                            torchvision_available=True))
     torch, modules = _make_fake_torch(np)
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -416,6 +417,8 @@ class _FakeTrackerProcessor:
         if input_points is not None:
             out["input_points"] = t.as_tensor(np.array(input_points, np.float32))
             out["input_labels"] = t.as_tensor(np.array(input_labels, np.int64))
+        if input_boxes is not None:
+            out["input_boxes"] = t.as_tensor(np.array(input_boxes, np.float32))
         return out
 
 
@@ -482,9 +485,13 @@ class _FakeSam3Processor:
         self.calls = []
 
     def __call__(self, images=None, text=None, input_boxes=None, input_boxes_labels=None,
-                 return_tensors=None):
+                 original_sizes=None, return_tensors=None):
+        if input_boxes is not None and images is None and original_sizes is None:
+            raise ValueError("Either images or original_sizes must be provided if "
+                             "input_boxes is not None")
         return self._inputs(images=images, text=text, input_boxes=input_boxes,
-                            input_boxes_labels=input_boxes_labels)
+                            input_boxes_labels=input_boxes_labels,
+                            original_sizes=original_sizes)
 
     def _inputs(self, **kw):
         np, t = self.np, self.torch
@@ -506,9 +513,10 @@ class _FakeSam3Processor:
         masks = outputs.pred_masks.sigmoid()
         keep = scores[0] > threshold
         kept_scores, kept = scores[0][keep], masks[0][keep]
-        h, w = target_sizes[0]
-        kept = sys.modules["torch.nn.functional"].interpolate(
-            kept.float()[None], size=(h, w))[0]
+        if target_sizes is not None:
+            h, w = target_sizes[0]
+            kept = sys.modules["torch.nn.functional"].interpolate(
+                kept.float()[None], size=(h, w))[0]
         return [{"scores": kept_scores, "masks": (kept > mask_threshold).to(t.long),
                  "boxes": None}]
 
@@ -630,10 +638,9 @@ class TestGeometry:
     def test_default_canvas_is_the_uploaded_image(self):
         """Masks come back in image space, so the transform is the identity.
 
-        Not a 1008x1008 canvas at scale (1.0, 1.5): that anisotropic squash is
-        something the processor never performs.  SAM 3 resizes preserving
-        aspect ratio and pads, so under it every mask on a non-square image
-        would be stretched and land beside the object.
+        Not a 1008x1008 canvas at scale (1.0, 1.5): the model does see the
+        image squashed onto a square, but the engines resize its masks back to
+        the image's own size before a client sees them.
         """
         canvas, tf = default_canvas_for(Size(1008, 672))
         assert canvas.to_dict() == {"width": 1008, "height": 672}
@@ -2063,7 +2070,8 @@ class TestLazyProbe:
         calls = []
         done = modelmgr.TorchProbe(available=True, version="9.9", cuda_available=True,
                                    cuda_capability=(8, 6), bf16_supported=True,
-                                   transformers_available=True)
+                                   transformers_available=True,
+                                   torchvision_available=True)
 
         def _probe(refresh=False):
             # Cached, as the real one is: ``calls`` counts actual probes.
@@ -2087,6 +2095,7 @@ class TestLazyProbe:
         assert info.detail["probed"] is False and info.detail["usable"] is None
         assert (info.device, info.dtype) == ("auto", "auto")
         assert info.torch_available is modelmgr._installed("torch")
+        assert info.detail["torchvision_available"] is modelmgr._installed("torchvision")
         assert info.weights_available is False
         assert set(info.capabilities) == {"pcs", "pvs", "exemplar_boxes"}
 
@@ -2255,8 +2264,10 @@ class TestExemplarBoxes:
         call = engine.mgr._loaded["pcs"].processor.calls[-1]
         assert call["input_boxes"] == [[[2.0, 3.0, 30.0, 20.0], [40.0, 10.0, 60.0, 40.0]]]
         assert call["input_boxes_labels"] == [[1, 0]]
-        assert call["images"] is not None, "boxes go to the processor with the image"
-        assert "pixel_values" in models[0].forward_calls[-1]
+        assert call["images"] is None and call["original_sizes"] == [[IMAGE_H, IMAGE_W]]
+        forward = models[0].forward_calls[-1]
+        assert "vision_embeds" in forward and "pixel_values" not in forward, \
+            "boxes reuse the cached encoding"
         assert "ignored" not in result.prompt
         assert "exemplar_boxes" in engine.describe().capabilities
 
@@ -2268,6 +2279,7 @@ class TestExemplarBoxes:
         call = engine.mgr._loaded["pcs"].processor.calls[-1]
         assert call["input_boxes"] == [[[2.0, 3.0, 30.0, 20.0]]]
         assert "input_boxes_labels" not in call
+        assert call["images"] is not None, "this processor scales boxes by the image alone"
         assert result.prompt["ignored"] == ["boxes:label=0"]
 
     def test_a_processor_without_boxes_withdraws_the_capability(self, fake_torch,

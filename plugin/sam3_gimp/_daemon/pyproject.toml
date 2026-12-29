@@ -128,11 +128,13 @@ mps = [
   "pillow>=10.0",
 ]
 
-# Everything the daemon needs at runtime EXCEPT torch, for installing into an
-# environment the user already has.  Splitting this out is not tidiness: the
-# "use my own PyTorch" flow installed the daemon with no extra at all, to avoid
-# disturbing a working torch -- and silently skipped transformers with it, so
-# the daemon came up torch-ready and could not import Sam3Model.
+# Everything the daemon needs at runtime EXCEPT torch and torchvision, for
+# installing into an environment the user already has.  SAM 3's processors do
+# need torchvision, but each torchvision build works with one torch build only,
+# so the two are installed together, from one index.  Splitting this out is not
+# tidiness: the "use my own PyTorch" flow installed the daemon with no extra at
+# all, to avoid disturbing a working torch -- and silently skipped transformers
+# with it, so the daemon came up torch-ready and could not import Sam3Model.
 runtime = [
   "transformers==5.16.1",
   "regex>=2023.0.0",
