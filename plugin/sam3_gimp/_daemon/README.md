@@ -105,6 +105,9 @@ gpu-host$ sam3gimpd serve --port 8765 --idle-ttl 0
 gimp-pc$  ssh -N -L 8765:127.0.0.1:8765 <gpu-host>
 ```
 
+To keep the daemon running after you log out of the GPU machine, start it with
+`nohup sam3gimpd serve ... &`.
+
 Then point the plug-in (*Setup ▸ Install ▸ Advanced ▸ Remote daemon*) at
 `http://127.0.0.1:8765`, with the token from the GPU machine's `runtime.json`.
 The tunnel encrypts the traffic and the daemon keeps its loopback-only

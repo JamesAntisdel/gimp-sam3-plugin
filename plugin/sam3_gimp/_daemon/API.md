@@ -257,6 +257,8 @@ Writing rules (daemon side):
   writes every file there -- logs included -- `0600`). On Windows the file is
   user-scoped by living under `%LOCALAPPDATA%`.
 * Written **after** the socket is listening, so its existence means "connectable".
+* If it cannot be written, the daemon logs why, releases the lock and exits `1`:
+  no client could find it, and it would only keep the next one from starting.
 * Deleted on clean shutdown -- if its `pid` still names this daemon; a file
   another daemon has taken over, or whose `pid` is not a number, is left
   alone. A stale file after a crash is normal and the handshake below is
@@ -354,6 +356,10 @@ cannot take the lock **exits 0 quietly** without touching `runtime.json` — the
 holder's file stays authoritative. Two plug-in invocations racing to spawn
 therefore converge on one daemon, which is why step 9 loops back to step 3
 rather than failing.
+
+A lock that cannot be used at all -- the lockfile cannot be opened, or the
+filesystem has no locks -- is a different case: the daemon logs the error and
+exits `1`.
 
 While the lock is held the file contains the holder's pid (at offset 0; on
 Windows the locked byte is 1 MiB further on, so the pid stays readable). A
@@ -470,7 +476,8 @@ Rules:
 * Mapping from original-image to uploaded-image is the **client's** business —
   the client chose the downscale factor. The daemon never sees the original size
   unless the client passes the optional `X-Source-Width` / `X-Source-Height`
-  headers, which it only echoes back for diagnostics.
+  headers, which it keeps with the cached image for diagnostics. No response
+  returns them.
 
 ---
 
@@ -783,7 +790,7 @@ its read without parsing; the in-band value is authoritative.
 |---|---|---|
 | `state` | string | `queued` \| `running` \| `done` \| `failed` \| `superseded` \| `cancelled` |
 | `progress` | float | `[0.0, 1.0]`, monotonically non-decreasing within a job |
-| `stage` | string | free-form but stable: `queued`, `encoding`, `prompting`, `decoding`, `packing`, `done`, `failed` |
+| `stage` | string | free-form but stable: `queued`, `loading model`, `encoding`, `prompting`, `decoding`, `packing`, `done`, `failed` |
 | `queue_position` | int \| null | `0` = next to run; `null` unless `state == "queued"` |
 | `superseded_by` | string \| null | the newer `job_id` that displaced this one |
 | `masks_available` | bool | `true` only when `state == "done"` and the frame is still retained |
@@ -792,8 +799,11 @@ its read without parsing; the in-band value is authoritative.
 
 Finished jobs, frame bytes included, are retained for **at least 120 s** after
 completion, and the **64** most recent are kept whatever their age; past 512
-retained jobs the oldest go regardless. After that the id yields
-`404 job_not_found`, and a client that polls slower than that must re-prompt.
+retained jobs the oldest go regardless. The frames of all retained jobs are
+also held to **256 MiB** in total: past that, jobs whose frame a client has
+already received go first, then the oldest, but never the one that finished
+last. After that the id yields `404 job_not_found`, and a client that polls
+slower than that must re-prompt.
 An image's encode job stays fetchable for as long as the image is cached, so a
 `cached: true` upload always names a job that exists.
 
@@ -1188,11 +1198,13 @@ milestones so a progress bar behaves sensibly across engines:
 | Stage | Progress | Note |
 |---|---|---|
 | `queued` | `0.0` | |
+| `loading model` | unchanged | the first use of a model in this daemon, before `encoding`; can take a minute or more |
 | `encoding` | `0.05 → 0.60` | `POST /images` jobs spend nearly all their time here |
 | `prompting` | `0.60 → 0.80` | cheap when the embedding is cached |
 | `decoding` | `0.80 → 0.95` | |
 | `packing` | `0.95 → 1.0` | crop, quantise to uint8, build the frame |
-| `done` / `failed` | `1.0` | |
+| `done` | `1.0` | |
+| `failed` | unchanged | stays where the job stopped |
 
 **Long-poll semantics for `GET /jobs/{id}?wait=N`:**
 
@@ -1477,7 +1489,7 @@ Every protocol test in `tests/daemon/` runs against the stub.
 | instances per result | 256 (`max_instances` ≤ this) | clipped, `truncated: true` |
 | queue depth | 16 pending jobs | `503 queue_full` |
 | `?wait=` | `[0, 30]` seconds | clamped, not an error |
-| job result retention | ≥ 120 s (up to 512 jobs); the 64 most recent always | then `404 job_not_found` |
+| job result retention | ≥ 120 s (up to 512 jobs); the 64 most recent whatever their age; at most 256 MiB of frames in all, received ones dropped first (§6.5) | then `404 job_not_found` |
 | embedding cache | 3 images (LRU, `--cache-size`); over it only while work is pending | eviction → `404 image_not_found` |
 | concurrent connections | 32 | closed on accept, no response |
 | connection idle | 10 s before the first request, 120 s between requests | closed |

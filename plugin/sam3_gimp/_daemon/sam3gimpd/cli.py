@@ -247,6 +247,28 @@ def resolve_engine(stub: bool, device: str = "auto") -> Any:
 # --------------------------------------------------------------------------- #
 # serve
 # --------------------------------------------------------------------------- #
+def _install_signal_handlers(server: Any) -> None:
+    """Shut down in order on SIGTERM, SIGINT and SIGHUP.
+
+    An ignored SIGHUP or SIGINT stays ignored: ``nohup`` and a shell's ``&``
+    set that so the process outlives the terminal.  SIGTERM always works.
+    """
+    def _signal(signum: int, _frame: Any) -> None:
+        LOG.info("signal %s received", signum)
+        server.request_shutdown(grace_ms=0, reason="signal-%s" % signum)
+
+    for name in ("SIGTERM", "SIGINT", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        if name != "SIGTERM" and signal.getsignal(sig) == signal.SIG_IGN:
+            continue
+        try:
+            signal.signal(sig, _signal)
+        except (ValueError, OSError):
+            pass  # not the main thread, or unsupported on this platform
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     from .server import InstanceLock, Sam3dServer   # local: keeps `doctor` cheap
 
@@ -257,7 +279,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
                              stderr=not args.no_stderr_log)
 
     lock = InstanceLock()
-    if not lock.acquire():
+    try:
+        acquired = lock.acquire()
+    except OSError as exc:
+        # Nobody else is running, so exit 0 would leave the launcher waiting
+        # for a runtime.json that is never written.
+        LOG.error("cannot use the instance lock %s: %s", lock.path, exc)
+        sys.stderr.write("sam3gimpd: cannot use the instance lock %s: %s\n"
+                         % (lock.path, exc))
+        return 1
+    if not acquired:
         # §3.4: the holder's runtime.json stays authoritative; exit 0 quietly so
         # two plug-in invocations racing to spawn converge on one daemon.
         LOG.info("another sam3gimpd instance holds %s; exiting", lock.path)
@@ -272,7 +303,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         parent_pid=args.parent_pid,
         idle_ttl=args.idle_ttl,
         cache_size=args.cache_size,
-        runtime_file=args.runtime_file or None,
+        # Not args.runtime_file: "--runtime-file=~/x" arrives with the "~" in it.
+        runtime_file=paths.runtime_file(),
         lock=lock,
         log_path=log_path,
         # This process *is* the daemon: if teardown stalls after a shutdown
@@ -280,18 +312,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         hard_exit_after_s=Sam3dServer.HARD_EXIT_AFTER_S,
     )
 
-    def _signal(signum: int, _frame: Any) -> None:
-        LOG.info("signal %s received", signum)
-        server.request_shutdown(grace_ms=0, reason="signal-%s" % signum)
-
-    for name in ("SIGTERM", "SIGINT", "SIGHUP"):
-        sig = getattr(signal, name, None)
-        if sig is not None:
-            try:
-                signal.signal(sig, _signal)
-            except (ValueError, OSError):
-                pass  # not the main thread, or unsupported on this platform
-
+    _install_signal_handlers(server)
     try:
         code = server.run()
     except BaseException as exc:  # noqa: BLE001 -- record, then re-raise nothing
@@ -430,13 +451,17 @@ def _query_running_daemon(timeout: float = 3.0) -> Optional[Dict[str, Any]]:
         if key not in info:
             return None
     public = {k: v for k, v in info.items() if k not in ("token", "proof_key")}
-    if not pid_alive(int(info["pid"])):
-        return {"reachable": False, "reason": "pid %s is not running" % info["pid"],
+    try:
+        pid, port = int(info["pid"]), int(info["port"])
+    except (TypeError, ValueError, OverflowError):
+        return {"reachable": False, "runtime": public,
+                "reason": "runtime.json is damaged: its pid or port is not a number"}
+    if not pid_alive(pid):
+        return {"reachable": False, "reason": "pid %d is not running" % pid,
                 "runtime": public}
     host = str(info.get("host") or "127.0.0.1")
     # A wildcard bind is where the daemon listens, not an address to dial.
     host = {"0.0.0.0": "127.0.0.1", "::": "::1", "[::]": "::1"}.get(host, host)
-    port = int(info["port"])
     proof_key = info.get("proof_key")
     auth = {"Authorization": "Bearer " + str(info["token"])}
     nonce = secrets.token_urlsafe(24)

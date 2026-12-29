@@ -16,7 +16,8 @@ Layout::
       runtime.json          handshake file: {port, token, pid, version, started_at}
       sam3gimpd.lock        single-instance lockfile
       logs/
-        sam3gimpd.log       daemon stdout/stderr + logging (rotated)
+        sam3gimpd.log       the daemon's own log (rotated)
+        sam3gimpd.stdio.log stdout/stderr of a daemon the plug-in started
         crash.log           last unhandled traceback
       weights.json          checkpoint location recorded by the plug-in's Setup
       hf/                   HF_HOME (weights cache, ~3.4 GB)
@@ -182,7 +183,8 @@ def log_dir() -> Path:
 
 
 def server_log() -> Path:
-    """Daemon log; also the target for the detached child's stdout/stderr."""
+    """The log the daemon writes itself.  The stdout/stderr of a daemon the
+    plug-in started go to ``sam3gimpd.stdio.log`` beside it."""
     return log_dir() / "sam3gimpd.log"
 
 
@@ -387,7 +389,7 @@ def read_json(path: os.PathLike | str) -> Optional[Any]:
     try:
         with open(path, "r", encoding="utf-8") as fh:
             text = fh.read()
-    except OSError:
+    except (OSError, ValueError):       # ValueError: bytes that are not UTF-8
         return None
     if not text.strip():
         return None

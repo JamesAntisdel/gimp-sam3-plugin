@@ -100,6 +100,9 @@ RETAIN_SECONDS = 120.0
 RETAIN_MIN_JOBS = 64
 #: Hard ceiling so a very long session cannot grow the table without bound.
 RETAIN_MAX_JOBS = 512
+#: Ceiling on the result frames held in all, whatever their number or age: one
+#: frame of 256 full-canvas masks is about 260 MB.
+RETAIN_MAX_BYTES = 256 * 1024 * 1024
 
 
 class Stage:
@@ -332,10 +335,17 @@ class Job:
     #: so a suspend/resume or a clock step does not expire them all at once.
     created_mono: float = field(default_factory=time.monotonic)
     finished_mono: Optional[float] = None
+    #: A client has received the whole frame, so it is the first to go when
+    #: retained results take too much memory.
+    fetched: bool = False
 
     @property
     def is_terminal(self) -> bool:
         return JobState.is_terminal(self.state)
+
+    @property
+    def frame_bytes(self) -> int:
+        return len(self.result.frame) if self.result is not None else 0
 
     def elapsed_ms(self, now: Optional[float] = None) -> float:
         if self.started_at is None:
@@ -381,11 +391,13 @@ class JobManager:
                  max_queue: int = 16,
                  retain_seconds: float = RETAIN_SECONDS,
                  retain_min_jobs: int = RETAIN_MIN_JOBS,
+                 retain_max_bytes: int = RETAIN_MAX_BYTES,
                  on_finished: Optional[Callable[[Job], None]] = None,
                  name: str = "sam3gimpd-worker") -> None:
         self.max_queue = int(max_queue)
         self.retain_seconds = float(retain_seconds)
         self.retain_min_jobs = int(retain_min_jobs)
+        self.retain_max_bytes = int(retain_max_bytes)
         self._on_finished = on_finished
         self._cv = threading.Condition(threading.RLock())
         self._jobs: Dict[str, Job] = {}
@@ -709,7 +721,8 @@ class JobManager:
 
     # -- retention ---------------------------------------------------------- #
     def _prune_locked(self, now: Optional[float] = None) -> None:
-        """Drop old finished jobs: keep >= ``retain_min_jobs`` and >= 120 s.
+        """Drop old finished jobs: keep >= ``retain_min_jobs`` and >= 120 s,
+        within ``retain_max_bytes`` of result frames.
 
         ``now`` is a ``time.monotonic()`` reading: ages are measured on the
         monotonic clock, never the wall clock.
@@ -717,14 +730,34 @@ class JobManager:
         now = now or time.monotonic()
         finished = [j for j in self._jobs.values()
                     if j.is_terminal and not j.pinned]
-        if len(finished) <= self.retain_min_jobs:
-            return
         finished.sort(key=lambda j: (j.finished_mono or j.created_mono))
-        droppable = len(finished) - self.retain_min_jobs
+        droppable = max(0, len(finished) - self.retain_min_jobs)
         for job in finished[:droppable]:
             age = now - (job.finished_mono or job.created_mono)
             if age >= self.retain_seconds or len(self._jobs) > RETAIN_MAX_JOBS:
                 self._jobs.pop(job.job_id, None)
+        self._prune_bytes_locked([j for j in finished
+                                  if j.job_id in self._jobs and j.frame_bytes])
+
+    def _prune_bytes_locked(self, held: List[Job]) -> None:
+        """Bring the frames of ``held``, oldest first, within the byte limit.
+
+        Frames a client already has go first, then the oldest.  The newest
+        always stays, however large: its client is about to ask for it.
+        """
+        total = sum(job.frame_bytes for job in held)
+        for job in sorted(held[:-1], key=lambda j: not j.fetched):
+            if total <= self.retain_max_bytes:
+                return
+            self._jobs.pop(job.job_id, None)
+            total -= job.frame_bytes
+
+    def mark_fetched(self, job_id: str) -> None:
+        """A client has received this job's whole frame."""
+        with self._cv:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job.fetched = True
 
     def unpin(self, job_id: str) -> None:
         with self._cv:
