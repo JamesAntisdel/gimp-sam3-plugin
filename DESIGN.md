@@ -152,8 +152,8 @@ So: **HTTP/1.1 with binary bodies** (`application/octet-stream` for pixels and m
 everything else). The plug-in uses stdlib `http.client`; the daemon can use any server library.
 `curl` works against it. A browser can hit `/status`.
 
-The daemon writes `%LOCALAPPDATA%\sam3-gimp\runtime.json` — `{port, token, pid, version,
-started_at}` — and the plug-in sends the token as a bearer header. `%LOCALAPPDATA%` is
+The daemon writes `%LOCALAPPDATA%\sam3-gimp\runtime.json` — `{port, token, proof_key, pid,
+version, started_at}` — and the plug-in sends the token as a bearer header. `%LOCALAPPDATA%` is
 user-scoped; on Linux and macOS the data directory is created private (mode 0700, files 0600).
 
 ### Endpoints
