@@ -333,6 +333,15 @@ class TestThresholding:
         assert cv.alpha_table(0, 0)[0] == 0        # threshold floors at 1
         assert cv.alpha_table(9999, 0)[255] == 255
 
+    @pytest.mark.parametrize("softness", [1, 10, 64])
+    @pytest.mark.parametrize("threshold", [1, 2, 5, 9, 128, 250, 255])
+    def test_empty_and_full_mask_values_stay_so_at_any_threshold(self, threshold, softness):
+        """The ramp reached below 0 at a low threshold, so the preview tinted
+        an object's whole box; Apply (outputs.threshold_table) does not."""
+        table = cv.alpha_table(threshold, softness)
+        assert table[0] == 0 and table[255] == 255
+        assert all(table[i] <= table[i + 1] for i in range(255))
+
     def test_binarize_matches_the_documented_comparison(self):
         """API §8.3: ``inside = value >= T``."""
         mask = bytes(range(256))
@@ -1163,6 +1172,55 @@ class TestOverlayCache:
         assert per_frame < 0.06, "%.0f ms per frame" % (per_frame * 1000)
 
 
+@pytest.mark.needs_gtk
+class TestInputDetails:
+    """Buttons, keys and wheel turns that are easy to get wrong."""
+
+    @pytest.fixture(autouse=True)
+    def _need_gtk(self):
+        if getattr(cv, "Sam3Canvas", None) is None:
+            pytest.skip("canvas GTK half unavailable")
+
+    @pytest.mark.parametrize("button", [8, 9])
+    def test_back_and_forward_are_not_clicks(self, widget, gdk, button):
+        widget.set_result_frame(two_disc_frame())
+        shown = [i.visible for i in widget.instances]
+        at = widget.image_to_widget_point(IMAGE_W / 2, IMAGE_H / 2)
+        click(gdk, widget, *at, button=button)
+        assert [i.visible for i in widget.instances] == shown
+        widget.set_interaction_mode("points")
+        click(gdk, widget, *at, button=button)
+        assert widget.points == []
+        click(gdk, widget, *at, button=3)
+        assert len(widget.points) == 1
+
+    def test_letter_shortcuts_work_with_caps_lock(self, widget, gdk):
+        def key(keyval):
+            ev = gdk.Event.new(gdk.EventType.KEY_PRESS)
+            ev.keyval = keyval
+            return widget.do_key_press_event(ev)
+
+        ants = widget._show_ants
+        assert key(gdk.KEY_A) is True and widget._show_ants is not ants
+        widget.zoom_to(3.0)
+        assert key(gdk.KEY_F) is True and widget.view.zoom != 3.0
+
+    def test_a_zoom_during_a_pan_is_kept(self, widget, gdk):
+        widget.zoom_to(3.0)
+        press(gdk, widget, 100, 100, button=2)
+        motion(gdk, widget, 105, 105)
+        scroll(gdk, widget, 105, 105, gdk.ScrollDirection.UP)
+        zoomed = widget.view.zoom
+        assert zoomed > 3.0
+        motion(gdk, widget, 106, 106)
+        before = widget.view
+        motion(gdk, widget, 111, 102)
+        assert widget.view.zoom == zoomed
+        assert widget.view.off_x - before.off_x == pytest.approx(5.0)
+        assert widget.view.off_y - before.off_y == pytest.approx(-4.0)
+        release(gdk, widget, 111, 102, button=2)
+
+
 class TestHarness:
     """``tools/canvas_harness.py`` is a deliverable, so it gets smoke-tested too."""
 
@@ -1179,6 +1237,35 @@ class TestHarness:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
+
+    @pytest.mark.needs_gtk
+    @pytest.mark.parametrize("how", ["raises", "failed"])
+    def test_a_failed_job_ends_the_busy_state(self, how):
+        """The canvas's busy bar kept running after a prompt that failed."""
+        import types
+        from gi.repository import GLib
+        harness = self._load()
+        busy, status = [], []
+
+        def job(_job_id, wait=0.0):
+            if how == "raises":
+                raise OSError("connection reset")
+            return "json", {"state": "failed"}
+
+        import queue
+        window = types.SimpleNamespace(
+            canvas=types.SimpleNamespace(set_busy=lambda on, *a: busy.append(on)),
+            _set_status=status.append, _work_q=queue.Queue(), _image_id="img", _stopping=False,
+            _client=types.SimpleNamespace(prompt_text=lambda *a: {"job_id": "j"}, job=job))
+        cls = next(c for c in vars(harness).values()
+                   if isinstance(c, type) and "_task_prompt" in vars(c))
+        window._job_failed = lambda text: cls._job_failed(window, text)
+        window._work_q.put((lambda *a: cls._task_prompt(window, *a), ("text", "r-1", "car")))
+        window._work_q.put(None)
+        cls._worker_loop(window)
+        while GLib.MainContext.default().iteration(False):
+            pass
+        assert busy == [False] and len(status) == 1
 
     @pytest.mark.needs_gtk
     def test_offline_engine_emits_conforming_frames(self):

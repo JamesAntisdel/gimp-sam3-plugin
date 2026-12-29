@@ -67,9 +67,9 @@ class _Result:
         self.truncated = False
 
 
-def _frame(request_id, image_id, w=8, h=8):
-    """A real decoded result frame with one 4x4 instance: something for the
-    list, the canvas and Apply to disagree about."""
+def _frame(request_id, image_id, w=8, h=8, scores=(0.9,)):
+    """A real decoded result frame with a 4x4 instance per score: something
+    for the list, the canvas and Apply to disagree about."""
     import client as C
     from ui import canvas as cv
     header = {
@@ -81,11 +81,12 @@ def _frame(request_id, image_id, w=8, h=8):
         "canvas_from_image": {"scale_x": 1.0, "scale_y": 1.0, "offset_x": 0.0, "offset_y": 0.0},
         "mask_encoding": "u8_soft", "elapsed_ms": 1.0, "truncated": False,
         "instances": [
-            {"instance_id": 0, "score": 0.9, "label": "x", "bbox": [0, 0, 4, 4],
-             "mask_width": 4, "mask_height": 4, "blob_offset": 0, "blob_length": 16},
+            {"instance_id": n, "score": score, "label": "x", "bbox": [0, 0, 4, 4],
+             "mask_width": 4, "mask_height": 4, "blob_offset": 16 * n, "blob_length": 16}
+            for n, score in enumerate(scores)
         ],
     }
-    return C.parse_result_frame(cv.encode_frame(header, [b"\xff" * 16]))
+    return C.parse_result_frame(cv.encode_frame(header, [b"\xff" * 16] * len(scores)))
 
 
 class _FakeClient:
@@ -98,6 +99,8 @@ class _FakeClient:
         self.pid = 4242
         self.image_id = None          # a fixed id: the same pixels uploaded again
         self.frames = False           # answer prompts with real result frames
+        self.scores = (0.9,)          # the scores in those frames
+        self.upload_errors = []       # exceptions for the next uploads to raise
         self.upload_gate = None       # an Event an upload waits on
         self.prompt_gates = {}        # text -> Event the prompt waits on
         self.prompt_errors = {}       # text -> [exception to raise, once each]
@@ -124,6 +127,8 @@ class _FakeClient:
         if self.upload_gate is not None:
             self.upload_gate.wait(5.0)
         self._check("upload")
+        if self.upload_errors:
+            raise self.upload_errors.pop(0)
         return _Accepted(self.image_id or "img-%d" % len(self._log))
 
     def run_text(self, image_id, text, request_id="", **kw):
@@ -139,7 +144,12 @@ class _FakeClient:
         errors = self.prompt_errors.get(text)
         if errors:
             raise errors.pop(0)
-        return _frame(request_id, image_id) if self.frames else _Result(request_id, image_id)
+        return self._answer(request_id, image_id)
+
+    def _answer(self, request_id, image_id):
+        if self.frames:
+            return _frame(request_id, image_id, scores=self.scores)
+        return _Result(request_id, image_id)
 
     def run_points(self, image_id, points, box=None, request_id="", **kw):
         self._check("run_points")
@@ -148,7 +158,7 @@ class _FakeClient:
             len(list(points or [])), kw.get("multimask"), kw.get("max_instances")))
         if self.point_errors:
             raise self.point_errors.pop(0)
-        return _frame(request_id, image_id) if self.frames else _Result(request_id, image_id)
+        return self._answer(request_id, image_id)
 
     def delete_image(self, image_id):
         self._log.append("delete")
@@ -1348,3 +1358,225 @@ def test_the_device_line_is_current_after_setup(harness, setup_window, monkeypat
     _pump(0.3)
     assert len(clients) == (2 if stopped else 1)
     assert log.count("hello") == hellos + 1
+
+
+# --------------------------------------------------------------------------- #
+# the list, the canvas and the score slider
+# --------------------------------------------------------------------------- #
+def _segment(dlg, text):
+    dlg._status.set_text("")
+    dlg._prompt_entry.set_text(text)
+    dlg._segment_text()
+    assert _wait_for_status(dlg, "instance(s)"), dlg._status.get_text()
+
+
+def _click_a_point(dlg, x=3.0, y=3.0):
+    dlg._status.set_text("")
+    dlg._canvas.add_point(x, y, 1)
+    assert _wait_for_status(dlg, "instance(s)"), dlg._status.get_text()
+
+
+def _selected_row(dlg):
+    model, row = dlg._tree.get_selection().get_selected()
+    return None if row is None else model[row][3]
+
+
+def test_a_phrase_takes_the_click_points_off_the_canvas(harness):
+    """README: Backspace removes the last *point*.  Points left on the canvas
+    after a phrase replaced its result with theirs, and joined the next click."""
+    md, dlg, clients, log = harness
+    if dlg._canvas is None:
+        pytest.skip("no canvas")
+    clients[0].frames = True
+    _click_a_point(dlg)
+    clients[0].scores = (0.9, 0.8)
+    _segment(dlg, "car")
+    assert dlg._canvas.points == []
+    dlg._canvas.remove_last_point()
+    _pump(0.3)
+    assert log.count("run_points") == 1 and len(dlg._instances) == 2
+    _click_a_point(dlg, 5.0, 5.0)
+    assert log[-1] == "points:1 multimask:True max:3"
+
+
+def test_the_selected_row_is_the_active_object_after_each_result(harness):
+    """README: the instance list mirrors the preview."""
+    md, dlg, clients, log = harness
+    if dlg._canvas is None:
+        pytest.skip("no canvas")
+    clients[0].frames = True
+    clients[0].scores = (0.9,) * 8
+    _segment(dlg, "window")
+    assert dlg._canvas.active_instance_id == 0 and _selected_row(dlg) == 0
+    dlg._tree.set_cursor(dlg._store[2].path, None, False)
+    assert dlg._canvas.active_instance_id == 2
+    for scores in ((0.9,) * 8, (0.9,) * 3):
+        clients[0].scores = scores
+        _segment(dlg, "window")
+        assert dlg._canvas.active_instance_id == 0 and _selected_row(dlg) == 0
+    dlg._tree.get_selection().unselect_all()       # Ctrl-click on the row
+    assert dlg._canvas.active_instance_id == -1
+    dlg._canvas.set_active_instance(1)             # a click on the preview
+    assert _selected_row(dlg) == 1
+
+
+def test_a_dimmed_row_keeps_its_tick(harness):
+    """Its box always reads unticked, so a click there silently unticked the
+    object, which then stayed out when the slider came down again."""
+    md, dlg, clients, log = harness
+    clients[0].frames = True
+    clients[0].scores = (0.9, 0.5)
+    _segment(dlg, "car")
+    dlg._score_scale.set_value(0.7)
+    dlg._on_row_toggled(None, "1")
+    said = dlg._status.get_text()
+    dlg._score_scale.set_value(0.3)
+    assert [bool(row[0]) for row in dlg._store] == [True, True]
+    assert "below the score threshold" in said
+    dlg._on_row_toggled(None, "1")
+    assert [bool(row[0]) for row in dlg._store] == [True, False]
+
+
+def test_a_clicks_candidates_are_all_offered_whatever_they_score(harness):
+    """README: a lone click returns up to three candidates, the best ticked."""
+    md, dlg, clients, log = harness
+    if dlg._canvas is None:
+        pytest.skip("no canvas")
+    clients[0].frames = True
+    clients[0].scores = (0.2, 0.15, 0.1)
+    dlg._score_scale.set_value(0.3)
+    _click_a_point(dlg)
+    assert [(bool(row[0]), bool(row[5])) for row in dlg._store] == [
+        (True, False), (False, False), (False, False)]
+    assert [i.instance_id for i in dlg.selected_instances()] == [0]
+    assert [i.instance_id for i in dlg._canvas.visible_instances] == [0]
+    assert dlg._apply_button.get_sensitive() and "1 of 3" in dlg._count_label.get_text()
+    assert not dlg._score_scale.get_sensitive()
+    dlg._canvas.set_mask_threshold(100, notify=True)      # the [ and ] keys
+    assert dlg._score_scale.get_value() == pytest.approx(0.3)
+    # The slider is for phrases, and applies again to the next one.
+    clients[0].scores = (0.9, 0.2)
+    _segment(dlg, "car")
+    assert [bool(row[5]) for row in dlg._store] == [False, True]
+    assert len(dlg.selected_instances()) == 1 and dlg._score_scale.get_sensitive()
+    _click_a_point(dlg)
+    dlg._clear_result()
+    dlg._canvas.set_mask_threshold(110, notify=True)
+    assert dlg._score_scale.get_value() == pytest.approx(0.3)
+
+
+# --------------------------------------------------------------------------- #
+# an upload that failed
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("by", ["segment", "box", "setup"])
+def test_a_failed_upload_is_made_again(harness, setup_window, by):
+    """The daemon is up but has no image: a prompt said "Not connected" for
+    ever, and Setup, which the error points at, changed nothing."""
+    import client as C
+    md, dlg, clients, log = harness
+    clients[0].upload_errors.append(C.RequestTimeout("no reply"))
+    dlg._use_projection.set_active(False)
+    assert _wait_for_status(dlg, "Open Setup / Doctor"), dlg._status.get_text()
+    uploads = log.count("upload")
+    if by == "setup":
+        setup_window.open()
+        assert _wait_for_status(dlg, "Ready"), dlg._status.get_text()
+    elif by == "box":
+        dlg._on_canvas_box(None, 1.0, 1.0, 7.0, 7.0)
+        assert _wait_for_status(dlg, "instance(s)"), dlg._status.get_text()
+        assert "box:[1.0, 1.0, 7.0, 7.0]" in log
+    else:
+        dlg._prompt_entry.set_text("car")
+        dlg._segment_text()
+        assert _wait_for_status(dlg, "instance(s)"), dlg._status.get_text()
+        assert log.count("run_text:car") == 1
+    _pump(0.2)
+    assert log.count("upload") == uploads + 1 and len(clients) == 1
+    assert dlg._accepted is not None and not dlg._recovering
+
+
+def test_a_prompt_without_pixels_says_so_once(harness, monkeypatch):
+    md, dlg, clients, log = harness
+    monkeypatch.setattr(md.MainDialog, "_read_pixels", lambda self: None)
+    dlg._accepted = None
+    dlg._prompt_entry.set_text("car")
+    dlg._segment_text()
+    assert _wait_for_status(dlg, "no image pixels"), dlg._status.get_text()
+    _pump(0.3)
+    assert "no image pixels" in dlg._status.get_text()
+    assert not dlg._recovering and dlg._last_action is None
+    assert not [w for w in log if w.startswith("run_text")]
+
+
+def test_the_view_stays_where_it_is_when_the_same_image_is_uploaded_again(harness):
+    import client as C
+    md, dlg, clients, log = harness
+    if dlg._canvas is None:
+        pytest.skip("no canvas")
+    dlg._canvas.zoom_to(16.0)
+    view = dlg._canvas.view
+    assert view.zoom == 16.0
+    clients[0].point_errors.append(C.ApiError("image_not_found", "gone", status=404))
+    _click_a_point(dlg)
+    assert log.count("upload") == 2
+    _pump(0.3)
+    assert dlg._canvas.view == view
+
+
+# --------------------------------------------------------------------------- #
+# the status line and the side panel
+# --------------------------------------------------------------------------- #
+def test_hints_and_errors_are_readable_at_the_default_size(harness):
+    md, dlg, clients, log = harness
+    dlg._set_status("Ready.")
+    _pump(0.2)
+    height = dlg._status.get_allocated_height()
+    canvas = dlg._canvas.get_allocated_height()
+    for text in md.MODE_HINTS.values():
+        dlg._set_status(text)
+        _pump(0.2)
+        assert dlg._status.get_text() == text
+        assert not dlg._status.get_layout().is_ellipsized(), text
+        assert dlg._status.get_tooltip_text() == text
+        assert dlg._status.get_allocated_height() == height
+        assert dlg._canvas.get_allocated_height() == canvas, "the canvas moved"
+    assert dlg._keys_hint.get_text() == md.KEYS_HINT
+    assert not dlg._keys_hint.get_layout().is_ellipsized()
+
+
+@pytest.mark.parametrize("text", ["cannot read bad\udce9name.xcf", "stage\0 two"])
+def test_any_error_text_can_be_shown(harness, text):
+    md, dlg, clients, log = harness
+    dlg._set_status("Segmenting…")
+    dlg._set_status(text)
+    shown = dlg._status.get_text()
+    assert shown == text.replace("\udce9", "?").replace("\0", "?")
+    assert dlg._status.get_tooltip_text() == shown
+
+
+def test_the_wheel_scrolls_the_side_panel_and_changes_no_setting(harness):
+    from gi.repository import Gdk, Gtk
+    md, dlg, clients, log = harness
+    numbers = [dlg._score_scale, dlg._mask_scale, dlg._opacity_scale, dlg._max_instances,
+               dlg._feather, dlg._grow, dlg._shrink, dlg._smooth, dlg._min_area, dlg._softness]
+    combos = [dlg._mode_combo, dlg._op_combo]
+    dlg._grow.set_value(10)
+    dlg._op_combo.set_active_id("subtract")
+    panel = dlg._score_scale
+    while not isinstance(panel, Gtk.ScrolledWindow):
+        panel = panel.get_parent()
+    position = panel.get_vadjustment()
+    assert position.get_upper() > position.get_page_size(), "the panel has nothing to scroll"
+    for widget in numbers + combos:
+        for direction in (Gdk.ScrollDirection.DOWN, Gdk.ScrollDirection.UP):
+            position.set_value(position.get_upper() / 4)
+            settings = [w.get_value() for w in numbers] + [w.get_active() for w in combos]
+            at = position.get_value()
+            event = Gdk.Event.new(Gdk.EventType.SCROLL)
+            event.window = widget.get_window()
+            event.direction = direction
+            Gtk.propagate_event(widget, event)
+            _pump(0.02)
+            assert settings == [w.get_value() for w in numbers] + [
+                w.get_active() for w in combos], widget
+            assert position.get_value() != at, "the panel did not scroll"
