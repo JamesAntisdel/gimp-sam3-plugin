@@ -711,7 +711,7 @@ class HarnessWindow(Gtk.Window):
             try:
                 fn(*args)
             except Exception as exc:  # keep the UI alive whatever the daemon does
-                GLib.idle_add(self._set_status, "error: %s" % (exc,))
+                GLib.idle_add(self._job_failed, "error: %s" % (exc,))
 
     def _task_upload(self):
         info = self._client.upload(self._rgb, self._image_w, self._image_h)
@@ -737,12 +737,12 @@ class HarnessWindow(Gtk.Window):
                 return
             state = body.get("state")
             if state in ("failed", "superseded", "cancelled"):
-                GLib.idle_add(self._set_status, "job %s: %s" % (job_id, state))
+                GLib.idle_add(self._job_failed, "job %s: %s" % (job_id, state))
                 return
             GLib.idle_add(
                 self._set_progress, body.get("progress", 0.0), body.get("stage", state or "")
             )
-        GLib.idle_add(self._set_status, "job %s timed out" % job_id)
+        GLib.idle_add(self._job_failed, "job %s timed out" % job_id)
 
     def _task_offline(self, kind, request_id, payload):
         time.sleep(0.12)  # a visible, honest hint that inference is not free
@@ -808,6 +808,10 @@ class HarnessWindow(Gtk.Window):
     def _set_status(self, text):
         self._status.set_text(text)
         return False
+
+    def _job_failed(self, text):
+        self.canvas.set_busy(False)
+        return self._set_status(text)
 
     def _set_progress(self, progress, stage):
         self.canvas.set_busy(True, stage, progress)

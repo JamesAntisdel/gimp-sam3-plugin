@@ -57,9 +57,10 @@ draw or a selection you made in GIMP becomes an *example* of what the phrase mea
 
 **Filtering, all local**
 
-Masks arrive as cropped soft 8-bit masks. The score slider decides which objects count, the
-mask-threshold slider decides how much of each mask counts, and both re-threshold bytes
-already in memory, with no round trip to the daemon.
+Masks arrive as cropped soft 8-bit masks. The score slider decides which of a phrase's
+matches count (a clicked point's candidates are always all listed), the mask-threshold
+slider decides how much of each mask counts, and both re-threshold bytes already in memory,
+with no round trip to the daemon.
 
 **Outputs, each a single undo step**
 
@@ -83,7 +84,8 @@ Setup are also in the menu, under *Filters ▸ AI Segmentation*:
 ```
 plug-in-sam3-segment            the window above
 plug-in-sam3-segment-by-text    phrase -> N objects, no window
-plug-in-sam3-segment-by-points  points/box -> 1 object, no window
+plug-in-sam3-segment-by-points  points/box -> 1 object, no window; max-instances above 1
+                                adds alternative readings of it
 plug-in-sam3-setup              Setup / Doctor; runs with no image open
 ```
 
@@ -194,12 +196,12 @@ and decode round trip, the test suite, and the tools for iterating against a rea
 | | Notes |
 |---|---|
 | GIMP 3.0.4 or newer | 3.0.0 shipped with broken Python plug-ins on Windows. |
-| Windows 10/11 with an NVIDIA GPU | The primary target. Needs NVIDIA driver 580 or newer. Tested on GIMP 3.2 from the Microsoft Store with an RTX 2080 Ti (11 GB). Whether both engines fit in 8 GB has not been measured. |
+| Windows 10/11 with an NVIDIA GPU | The primary target. Needs NVIDIA driver 580 or newer; for cards older than the GTX 16 and RTX 20 series Setup installs the CUDA 12.6 build, which is untested. Tested on GIMP 3.2 from the Microsoft Store with an RTX 2080 Ti (11 GB). Whether both engines fit in 8 GB has not been measured. |
 | CPU only, any OS | Setup installs PyTorch's CPU wheels. Expect minutes per prompt; the window says so. Not yet tested. |
 | AMD with ROCm, Linux only | Setup installs PyTorch's ROCm 7.1 wheels when it finds `/dev/kfd` plus a ROCm runtime. Not yet tested. |
 | Apple Silicon | Setup installs PyTorch from PyPI, which runs on the GPU through MPS. Needs macOS 14 or newer. Not yet tested. |
 | Intel Mac | Not supported. PyTorch stopped publishing macOS x86_64 wheels at 2.2, and Setup says so before it starts. |
-| Linux GIMP | The daemon, the canvas and both windows run and are tested on Linux; the plug-in has not yet been run inside GIMP there. |
+| Linux GIMP | The daemon, the canvas and both windows run and are tested on Linux; in GIMP 3.2.8 the menu entries, Setup and every output have been checked with the stub engine, but not yet with a GPU. |
 | Remote GPU | Run the daemon on the GPU machine and reach it through an SSH tunnel, then enter the tunnel's address and the daemon's token under *Setup ▸ Advanced*. The link itself is plain HTTP, and Setup warns about an address that is not loopback. See [docs/INSTALL.md](docs/INSTALL.md#a-daemon-on-another-machine). |
 | Disk | About 8 GB: 3.4 GB of weights plus a torch virtualenv of 3 to 4.5 GB. |
 | Python | Not needed. `uv` provisions a pinned interpreter under `%LOCALAPPDATA%\sam3-gimp\venv`, or point Setup at an environment you already have — anything from 3.10 up, no upper limit. |

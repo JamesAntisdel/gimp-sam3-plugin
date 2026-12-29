@@ -70,7 +70,7 @@ authority on field names and types; mirror it.
   and the connection is closed. A response the client stops reading for 15 s
   is abandoned and the connection closed; nothing else is written on it.
 * **Keep-alive** is supported and expected (`Connection: keep-alive`). The
-  plug-in reuses one `http.client.HTTPConnection` per worker thread. Because the
+  plug-in takes each request's connection from a small shared pool. Because the
   daemon closes idle connections, a client must retry a request **once** on a
   fresh socket when a reused one turns out to be closed.
 * **Every response carries `Content-Length`.** No chunked transfer encoding, in
@@ -257,6 +257,8 @@ Writing rules (daemon side):
   writes every file there -- logs included -- `0600`). On Windows the file is
   user-scoped by living under `%LOCALAPPDATA%`.
 * Written **after** the socket is listening, so its existence means "connectable".
+* If it cannot be written, the daemon logs why, releases the lock and exits `1`:
+  no client could find it, and it would only keep the next one from starting.
 * Deleted on clean shutdown -- if its `pid` still names this daemon; a file
   another daemon has taken over, or whose `pid` is not a number, is left
   alone. A stale file after a crash is normal and the handshake below is
@@ -325,12 +327,13 @@ Writing rules (daemon side):
 SPAWN:
 6.  Take the spawn lock (see 3.4). Record t0 = time().
 7.  Launch the daemon detached (see §13). Never wait on it, never read its pipes.
-8.  Poll every 100 ms for runtime.json with mtime >= t0 - 1.0 and a parseable body,
-    up to 60 s (a first start imports torch cold).
+8.  Poll every 100 ms for a valid runtime.json other than the one judged unusable
+    above (another pid or token), up to 60 s (a first start imports torch cold).
     If the child exits 0 ("another instance holds the lock", §3.4)  -> keep polling for the
                                                                        holder's runtime.json until
                                                                        the same deadline.
-    On timeout -> surface the last 40 lines of logs/sam3gimpd.log to the user and fail.
+    On timeout -> surface the last 40 lines of logs/sam3gimpd.log, and of
+    logs/sam3gimpd.stdio.log (§13), to the user and fail.
 9.  Go to step 3. Allow at most 2 SPAWN attempts per plug-in invocation.
 ```
 
@@ -343,8 +346,11 @@ only when all of these hold: the lock file names its pid; the process is a
 `sam3gimpd serve` running as this user (checked from its command line);
 it was created no later than the lock file was written; it has held the lock
 for longer than a cold start can take (120 s); and it does not answer `/hello`
-with a valid proof. Anything less and the client waits or gives up instead --
-a pid it cannot prove is its own daemon is never signalled.
+with a valid proof, whichever `runtime.json` it publishes: the client's own, or
+the one named by the process's `--runtime-file` or `SAM3D_RUNTIME_FILE`. The
+launcher therefore always passes `--runtime-file`. Anything less and the client
+waits or gives up instead -- a pid it cannot prove is its own daemon is never
+signalled, nor is one whose `runtime.json` it cannot determine.
 
 ### 3.4 Single instance
 
@@ -354,6 +360,10 @@ cannot take the lock **exits 0 quietly** without touching `runtime.json` — the
 holder's file stays authoritative. Two plug-in invocations racing to spawn
 therefore converge on one daemon, which is why step 9 loops back to step 3
 rather than failing.
+
+A lock that cannot be used at all -- the lockfile cannot be opened, or the
+filesystem has no locks -- is a different case: the daemon logs the error and
+exits `1`.
 
 While the lock is held the file contains the holder's pid (at offset 0; on
 Windows the locked byte is 1 MiB further on, so the pid stays readable). A
@@ -415,7 +425,7 @@ headers, and close the connection.
 | `model_load_failed` | 500 | checkpoint present but would not load (also used as a *job* error) |
 | `inference_failed` | 500 | job error only: the forward pass raised |
 | `internal_error` | 500 | unhandled exception; `detail.trace_id` correlates with `sam3gimpd.log` |
-| `engine_unavailable` | 503 | torch/transformers missing, or the gated weights are absent, and the daemon is not in `--stub` mode |
+| `engine_unavailable` | 503 | torch/torchvision/transformers missing or mismatched, or the gated weights are absent, and the daemon is not in `--stub` mode |
 | `queue_full` | 503 | job queue at capacity (§15) |
 | `shutting_down` | 503 | `POST /shutdown` has been accepted; the daemon takes no new work. Also the `error` of a job cancelled because the daemon shut down before it started. |
 
@@ -458,19 +468,17 @@ Rules:
   as `canvas_from_image: {scale_x, scale_y, offset_x, offset_y}`, on both
   `POST /images` and every result header.
 * **Clients MUST use the reported transform and MUST NOT hardcode it.** The
-  reference policy is the **identity**: masks are post-processed with
-  `target_sizes` equal to the uploaded image (the reference example's
-  `original_sizes`), so `Sam3Processor` undoes its own resize and padding and
-  the canvas *is* the uploaded image.
-  This replaced an "anisotropic squash onto 1008×1008" policy that the
-  processor never actually performed — SAM 3 resizes preserving aspect ratio
-  and pads — so on any non-square image every mask came back stretched and
-  landed beside its object. A client that hardcodes either policy will
-  misplace masks the moment it changes again.
+  reference policy is the **identity**. SAM 3 squashes the upload onto a
+  1008×1008 square, whatever its aspect ratio and with no padding, and the
+  daemon resizes each mask from the model's square straight back to the
+  upload's width and height, so the canvas *is* the uploaded image. A client
+  that hardcodes the identity will misplace masks the moment the policy
+  changes.
 * Mapping from original-image to uploaded-image is the **client's** business —
   the client chose the downscale factor. The daemon never sees the original size
   unless the client passes the optional `X-Source-Width` / `X-Source-Height`
-  headers, which it only echoes back for diagnostics.
+  headers, which it keeps with the cached image for diagnostics. No response
+  returns them.
 
 ---
 
@@ -661,7 +669,7 @@ Content-Type: application/json
 | Field | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `request_id` | string | **yes** | — | client-generated, 1–64 chars of `[A-Za-z0-9._:-]`. Echoed everywhere. See §10. |
-| `text` | string | **yes** | — | 1–512 chars. SAM 3 wants a *simple noun phrase* (`"red car"`), not a relational description (`"the car on the left"`). The daemon does not rewrite it. |
+| `text` | string | **yes** | — | 1–512 chars, and no longer than the model's text encoder reads: 32 tokens, two of them its start and end markers (a token is a word or part of one). The tokens can only be counted with the model loaded, so a longer text is accepted and its *job* fails with `bad_request`. SAM 3 wants a *simple noun phrase* (`"red car"`), not a relational description (`"the car on the left"`). The daemon does not rewrite it. |
 | `score_threshold` | float | no | `0.02` | `[0.0, 1.0]`. Deliberately low: the client filters locally with a slider, so a round trip per slider tick is unnecessary. This value is a **hard ceiling** on what that slider can reveal -- anything below it is dropped here and never reaches the client -- so it sits well under any sensible user-facing default. |
 | `max_instances` | int | no | `64` | `[1, 256]`; the daemon keeps the highest-scoring N and sets `truncated: true` in the result header if it dropped any. |
 | `boxes` | array | no | `[]` | Exemplar boxes in **uploaded-image** coordinates, `[x0, y0, x1, y1]` finite floats, half-open, `x1 > x0`, `y1 > y0`, clipped to the image (one that misses it is `400 bad_request`, §5). `label` is the integer `1` (positive, the default) or `0` (negative); anything else is `400 bad_request`. Requires the `exemplar_boxes` capability; otherwise ignored and reported in `result.prompt.ignored` as `"boxes"`. A negative box is used only when the processor accepts box labels -- sent unlabelled it would be read as positive and select exactly what was excluded -- and is otherwise dropped and reported as `"boxes:label=0"`. The capability is confirmed on the first text prompt, so `/hello` may drop it after that if the processor takes no boxes. |
@@ -783,7 +791,7 @@ its read without parsing; the in-band value is authoritative.
 |---|---|---|
 | `state` | string | `queued` \| `running` \| `done` \| `failed` \| `superseded` \| `cancelled` |
 | `progress` | float | `[0.0, 1.0]`, monotonically non-decreasing within a job |
-| `stage` | string | free-form but stable: `queued`, `encoding`, `prompting`, `decoding`, `packing`, `done`, `failed` |
+| `stage` | string | free-form but stable: `queued`, `loading model`, `encoding`, `prompting`, `decoding`, `packing`, `done`, `failed` |
 | `queue_position` | int \| null | `0` = next to run; `null` unless `state == "queued"` |
 | `superseded_by` | string \| null | the newer `job_id` that displaced this one |
 | `masks_available` | bool | `true` only when `state == "done"` and the frame is still retained |
@@ -792,8 +800,11 @@ its read without parsing; the in-band value is authoritative.
 
 Finished jobs, frame bytes included, are retained for **at least 120 s** after
 completion, and the **64** most recent are kept whatever their age; past 512
-retained jobs the oldest go regardless. After that the id yields
-`404 job_not_found`, and a client that polls slower than that must re-prompt.
+retained jobs the oldest go regardless. The frames of all retained jobs are
+also held to **256 MiB** in total: past that, jobs whose frame a client has
+already received go first, then the oldest, but never the one that finished
+last. After that the id yields `404 job_not_found`, and a client that polls
+slower than that must re-prompt.
 An image's encode job stays fetchable for as long as the image is cached, so a
 `cached: true` upload always names a job that exists.
 
@@ -1123,7 +1134,9 @@ and must not resample in pure Python. Instead:
 2. Scale it to `DW × DH` with **GIMP's own scaler** (GEGL, in C, cubic or
    NoHalo). Quality is high and the cost is negligible.
 3. Composite it at `(X0, Y0)` into a full-size `W0 × H0` channel that is `0`
-   everywhere else.
+   everywhere else. Write in the gray format the target stores: `"Y u8"` for a
+   layer mask or a channel of an image that is not 8-bit non-linear, where
+   `"Y' u8"` would be converted and turn 128 into 55.
 4. **Threshold at the user's `T`** — after scaling, never before.
 
 Steps 2–4 are what "GIMP does the upsampling" means in `DESIGN.md`. A canvas
@@ -1188,11 +1201,13 @@ milestones so a progress bar behaves sensibly across engines:
 | Stage | Progress | Note |
 |---|---|---|
 | `queued` | `0.0` | |
+| `loading model` | unchanged | the first use of a model in this daemon, before `encoding`; can take a minute or more |
 | `encoding` | `0.05 → 0.60` | `POST /images` jobs spend nearly all their time here |
 | `prompting` | `0.60 → 0.80` | cheap when the embedding is cached |
 | `decoding` | `0.80 → 0.95` | |
 | `packing` | `0.95 → 1.0` | crop, quantise to uint8, build the frame |
-| `done` / `failed` | `1.0` | |
+| `done` | `1.0` | |
+| `failed` | unchanged | stays where the job stopped |
 
 **Long-poll semantics for `GET /jobs/{id}?wait=N`:**
 
@@ -1416,14 +1431,15 @@ history.
 
 **Logging.** The daemon logs to `<base>/logs/sam3gimpd.log` (`0600`), rotated
 at 5 MB with three old copies kept. Rotation copies the file aside and truncates
-it in place, because the launcher's stdout/stderr redirect (below) writes to
-the same file and must keep landing in the live one.
+it in place, so that whatever else has the file open, such as the launcher for
+its spawn banner, keeps writing to the live one.
 
 **Detached spawn** (mirrors `DESIGN.md` §4):
 
 * Windows: `pythonw.exe` (never `python.exe` — it flashes a console),
   `creationflags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, stdout/stderr
-  redirected to `<base>/logs/sam3gimpd.log`, `close_fds=True`.
+  redirected to `<base>/logs/sam3gimpd.stdio.log` (the previous run's is kept
+  as `.1`), `close_fds=True`.
 * POSIX: `start_new_session=True`, same redirection.
 * The child must outlive the plug-in process that spawned it. The launcher never
   calls `wait()`.
@@ -1434,7 +1450,13 @@ the same file and must keep landing in the live one.
 **Environment** the launcher sets for the child: `HF_HOME=<base>/hf`,
 `HF_HUB_DISABLE_PROGRESS_BARS=1`, `HF_HUB_DISABLE_TELEMETRY=1`,
 `PYTHONUNBUFFERED=1`, and `SAM3_GIMP_HOME=<base>` — see
-`sam3gimpd.paths.daemon_environ()`.
+`launcher.daemon_environ()`. Every path in it is absolute, because the
+child's working directory is `<base>`. `PYTHONHOME` is never passed on, and
+`PYTHONPATH` only to a command a developer chose (`SAM3D_COMMAND`, for one) or
+to the interpreter the launcher itself runs in: some GIMP builds set both for
+the Python they bundle, and another version cannot start with them. Nor are the
+`LD_PRELOAD` and `LD_LIBRARY_PATH` entries that GIMP's AppImage adds for the
+libraries inside it.
 
 ---
 
@@ -1445,8 +1467,9 @@ developed on a machine with no GPU and no weights. A stub daemon is a fully
 conforming implementation of this document. Specifically:
 
 * It imports **no torch, no transformers, no numpy** — ever, on any code path.
-* `GET /hello` reports `engine_mode: "stub"`, `device: "stub"`, and the same
-  `capabilities` list a real engine would.
+* `GET /hello` reports `engine_mode: "stub"`, `device: "stub"`, and
+  `capabilities: ["pcs", "pvs"]`. It has no `exemplar_boxes`: boxes sent with a
+  text prompt are accepted and reported in `result.prompt.ignored`.
 * Results are **deterministic**: the same `(image_id, prompt)` yields byte-identical
   frames. Geometry is derived from a hash of the prompt text (PCS) or from the
   supplied points/box (PVS), so different prompts give visibly different blobs.
@@ -1471,13 +1494,14 @@ Every protocol test in `tests/daemon/` runs against the stub.
 | upload body | `1008 × 1008 × 3 = 3 048 192` bytes | `413 payload_too_large` |
 | JSON body | 256 KiB | `413 payload_too_large` |
 | `text` | 512 characters | `400 bad_request` |
+| `text`, in tokens | 32, start and end markers included (the model's own limit) | job error `bad_request` |
 | `points` | 64 | `400 bad_request` |
 | `boxes` | 16 | `400 bad_request` |
 | `request_id` | 64 chars, `[A-Za-z0-9._:-]` | `400 bad_request` |
 | instances per result | 256 (`max_instances` ≤ this) | clipped, `truncated: true` |
 | queue depth | 16 pending jobs | `503 queue_full` |
 | `?wait=` | `[0, 30]` seconds | clamped, not an error |
-| job result retention | ≥ 120 s (up to 512 jobs); the 64 most recent always | then `404 job_not_found` |
+| job result retention | ≥ 120 s (up to 512 jobs); the 64 most recent whatever their age; at most 256 MiB of frames in all, received ones dropped first (§6.5) | then `404 job_not_found` |
 | embedding cache | 3 images (LRU, `--cache-size`); over it only while work is pending | eviction → `404 image_not_found` |
 | concurrent connections | 32 | closed on accept, no response |
 | connection idle | 10 s before the first request, 120 s between requests | closed |

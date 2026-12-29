@@ -199,6 +199,10 @@ PROMPT_HINT = (
     "object to select it, right-click (or Shift-click) a spot to exclude it, Ctrl-drag a box."
 )
 
+#: The canvas's keys and gestures, next to its zoom buttons.
+KEYS_HINT = ("Scroll zooms, middle-drag pans, [ and ] nudge the mask threshold, "
+             "A toggles the ants, Backspace removes the last point, Esc clears them.")
+
 #: What the status line says when the canvas click mode changes.
 MODE_HINTS = {
     "select": ("Canvas click picks objects: left-click an object to tick or untick it. "
@@ -340,6 +344,7 @@ class MainDialog(Gtk.Dialog):
         self._request_counter = 0
         self._latest_request_id = ""
         self._suppress_toggle = False
+        self._suppress_activate = False  # the list and the canvas are being brought in step
         self._last_action: Optional[_Prompt] = None  # the running prompt; replayed on reconnect
         self._recovering = False     # a session restart or a re-upload for a replay is in flight
         self._retrying = False       # the running job is a replay
@@ -399,6 +404,7 @@ class MainDialog(Gtk.Dialog):
         self._job_kind = ""            # "text" | "points": what the running job is
         self._job_text: Optional[str] = None     # the phrase the running job was asked for
         self._result_text: Optional[str] = None  # ...and the one ``_result`` came from (Apply)
+        self._result_kind = ""         # "text" | "points": what ``_result`` answers
         self._running_rid = ""         # request id of the prompt last submitted, until it ends
         self._exemplar_boxes: List[Dict[str, Any]] = []   # PCS example boxes, uploaded space
         self._load_settings()
@@ -486,9 +492,12 @@ class MainDialog(Gtk.Dialog):
         self._progress.set_text("Connecting…")
         box.pack_start(self._progress, False, False, 0)
 
-        self._status = Gtk.Label()
-        self._status.set_xalign(0.0)
-        self._status.set_ellipsize(Pango.EllipsizeMode.END)
+        self._status = _two_line_label()
+        # Always two lines high, so that a longer message does not resize the
+        # canvas above it.
+        self._status.set_yalign(0.0)
+        self._status.set_size_request(
+            -1, self._status.create_pango_layout("\n").get_pixel_size()[1])
         box.pack_start(self._status, False, False, 0)
         self._set_status("Connecting to the daemon…")
         return box
@@ -527,15 +536,10 @@ class MainDialog(Gtk.Dialog):
             btn.connect("clicked", lambda _b, f=fn: _quiet(f))
             tools.pack_start(btn, False, False, 0)
             self._zoom_buttons[label] = btn
-        keys = Gtk.Label()
-        keys.set_markup(
-            '<span size="small" alpha="65%">Scroll zooms, middle-drag pans, '
-            "[ and ] nudge the mask threshold, A toggles the ants, "
-            "Backspace removes the last point, Esc clears them.</span>"
-        )
-        keys.set_xalign(1.0)
-        keys.set_ellipsize(Pango.EllipsizeMode.END)
-        tools.pack_end(keys, True, True, 0)
+        self._keys_hint = _two_line_label()
+        self._keys_hint.set_markup('<span size="small" alpha="65%%">%s</span>' % KEYS_HINT)
+        self._keys_hint.set_tooltip_text(KEYS_HINT)
+        tools.pack_end(self._keys_hint, True, True, 0)
         box.pack_start(tools, False, False, 0)
         return box
 
@@ -586,6 +590,10 @@ class MainDialog(Gtk.Dialog):
         box.pack_start(self._build_instance_list(), True, True, 0)
         box.pack_start(self._build_filters(), False, False, 0)
         box.pack_start(self._build_output(), False, False, 0)
+        for widget in (self._score_scale, self._max_instances, self._mask_scale,
+                       self._opacity_scale, self._mode_combo, self._op_combo, self._feather,
+                       self._grow, self._shrink, self._smooth, self._min_area, self._softness):
+            widget.connect("scroll-event", _scroll_the_panel)
 
         outer.add(box)
         return outer
@@ -654,7 +662,8 @@ class MainDialog(Gtk.Dialog):
             "objects were found than you expected. SAM 3 often returns one "
             "object as several partial matches, so a high value here is the "
             "usual reason you get only a fragment.\n\n"
-            "Raise it when unrelated things get selected."
+            "Raise it when unrelated things get selected.\n\n"
+            "Applies to text prompts; the candidates for a clicked point are all listed."
         )
         inner.pack_start(_labelled("Score threshold", self._score_scale), False, False, 0)
         inner.pack_start(
@@ -1029,8 +1038,8 @@ class MainDialog(Gtk.Dialog):
         if self._recovering:
             self._recovering = False
             prompt, self._last_action = self._last_action, None
-            if prompt is not None:
-                self._set_status("Reconnected; repeating the last prompt…")
+            if prompt is not None and self._accepted is not None:
+                self._set_status("Connected; running the last prompt…")
                 self._send_prompt(prompt, replay=True)
         if accepted is not None and payload.get("projection") != self._projection_wanted():
             # The switch moved while these pixels were on their way.
@@ -1068,7 +1077,8 @@ class MainDialog(Gtk.Dialog):
                    for i in self._instances} if keep else {}
         if self._canvas is not None:
             try:
-                self._canvas.set_image(uploaded.pixels, geometry.width, geometry.height)
+                self._canvas.set_image(uploaded.pixels, geometry.width, geometry.height,
+                                       keep_view=same_size)
             except Exception:  # pragma: no cover
                 traceback.print_exc()
         if keep:
@@ -1089,6 +1099,7 @@ class MainDialog(Gtk.Dialog):
         """
         self._result = None
         self._result_text = None
+        self._result_kind = ""
         self._blob = b""
         self._instances = []
         self._visible = {}
@@ -1096,13 +1107,18 @@ class MainDialog(Gtk.Dialog):
             self._exemplar_boxes = []
         if self._canvas is not None:
             _quiet(lambda: self._canvas.set_result({}, b"", keep_view=True))
+        self._apply_score_cut()
         if not keep_points:
-            self._pvs_box = None
-            self._point_count = 0     # so the canvas's points-changed is not a "Backspace"
-            if self._canvas is not None:
-                _quiet(self._canvas.clear_points)
-            self._sync_canvas_boxes()
+            self._forget_point_prompt()
         self._refresh_instance_list(rebuild=True)
+
+    def _forget_point_prompt(self) -> None:
+        """Take the click points and their box off the canvas."""
+        self._pvs_box = None
+        self._point_count = 0     # so the canvas's points-changed is not a "Backspace"
+        if self._canvas is not None:
+            _quiet(self._canvas.clear_points)
+        self._sync_canvas_boxes()
 
     # ------------------------------------------------------------------ #
     # keeping the daemon: keepalive + reconnect
@@ -1290,17 +1306,18 @@ class MainDialog(Gtk.Dialog):
         return rid
 
     def _ready_to_prompt(self) -> bool:
-        """Connected with an image uploaded.  A running prompt is no bar: the
-        newer request supersedes it on the daemon (API.md §10) and its late
-        result is dropped here by request id.  An upload in flight is: until
-        it lands there is no image id the prompt could name."""
+        """Connected, and not in the middle of an upload.  A running prompt is
+        no bar: the newer request supersedes it on the daemon (API.md §10) and
+        its late result is dropped here by request id.  An upload in flight is:
+        until it lands there is no image id the prompt could name.  After one
+        that failed there is none either, but :meth:`_send_prompt` sees to it."""
         if self._recovering:
             self._set_status("Reconnecting to the daemon…")
             return False
         if self._client is not None and self._accepted is None and self._uploading:
             self._set_status("Uploading the image to the daemon; one moment…")
             return False
-        if self._client is None or self._accepted is None:
+        if self._client is None:
             self._set_status("Not connected to the daemon yet.")
             return False
         return True
@@ -1337,6 +1354,13 @@ class MainDialog(Gtk.Dialog):
             return
         if not self._ready_to_prompt():
             return
+        if self._accepted is None:
+            # The last upload failed on a connection that is still good.  Try
+            # it again; the prompt runs when it lands.
+            self._last_action = prompt
+            self._recovering = True
+            self._upload_again("Uploading the image to the daemon…")
+            return
         client = self._client
         image_id = self._accepted.image_id
         rid = self._next_request_id()
@@ -1360,10 +1384,10 @@ class MainDialog(Gtk.Dialog):
                   progress: Callable[[Any], None]) -> Tuple[Callable[[], Any], str]:
         """The worker's half of a text prompt, and what the status line says."""
         boxes = list(prompt.boxes) if self._daemon_takes_boxes() else None
-        # The canvas shows exactly the boxes this prompt carries: a point
-        # prompt's box is not part of a text prompt.
-        self._pvs_box = None
-        self._sync_canvas_boxes()
+        # The canvas shows exactly what this prompt carries.  Points left from
+        # an earlier one would join the next click, and Backspace would swap
+        # this result for theirs.
+        self._forget_point_prompt()
         self._remember_prompt(prompt.text)
 
         def _work() -> Any:
@@ -1710,6 +1734,7 @@ class MainDialog(Gtk.Dialog):
 
         self._result = result
         self._result_text = self._job_text
+        self._result_kind = self._job_kind
         self._blob = b"".join(inst.mask for inst in result.instances)
         self._adopt_result(result)
         if self._device_pending():
@@ -1752,7 +1777,7 @@ class MainDialog(Gtk.Dialog):
         if self._canvas is not None:
             try:
                 self._canvas.set_result(result.header, self._blob, keep_view=True)
-                self._canvas.set_score_threshold(self._score_scale.get_value())
+                self._apply_score_cut()
                 self._canvas.set_mask_threshold(int(round(self._mask_scale.get_value())))
                 self._instances = list(self._canvas.instances)
             except Exception:  # pragma: no cover
@@ -1781,13 +1806,22 @@ class MainDialog(Gtk.Dialog):
                 traceback.print_exc()
         self._visible[int(instance_id)] = bool(visible)
 
-    def _on_score_changed(self) -> None:
-        value = self._score_scale.get_value()
+    def _score_cut(self) -> float:
+        """The score an object needs to count.  A point prompt's candidates
+        all do: they are alternatives for the object that was clicked, scored
+        on how well each mask fits it, not matches that may be wrong."""
+        return 0.0 if self._result_kind == "points" else self._score_scale.get_value()
+
+    def _apply_score_cut(self) -> None:
+        self._score_scale.set_sensitive(self._result_kind != "points")
         if self._canvas is not None:
             try:
-                self._canvas.set_score_threshold(value)
+                self._canvas.set_score_threshold(self._score_cut())
             except Exception:  # pragma: no cover
                 traceback.print_exc()
+
+    def _on_score_changed(self) -> None:
+        self._apply_score_cut()
         self._refresh_instance_list()
 
     def _on_mask_threshold_changed(self) -> None:
@@ -1806,7 +1840,7 @@ class MainDialog(Gtk.Dialog):
 
     def selected_instances(self) -> List[Any]:
         """Instances the user actually wants: visible *and* above the score slider."""
-        threshold = self._score_scale.get_value()
+        threshold = self._score_cut()
         return [
             inst for inst in self._instances
             if self._is_visible(inst.instance_id) and float(inst.score) >= threshold
@@ -1823,10 +1857,13 @@ class MainDialog(Gtk.Dialog):
         under the pointer -- "randomly selected or not".  Only a new result
         (``rebuild=True``) replaces the rows.
         """
-        threshold = self._score_scale.get_value()
+        threshold = self._score_cut()
         ids_shown = [int(row[3]) for row in self._store]
         ids_now = [int(inst.instance_id) for inst in self._instances]
         self._suppress_toggle = True
+        # Emptying the list walks its selection through the rows being
+        # removed; the canvas must not follow it to an object that has gone.
+        suppressed, self._suppress_activate = self._suppress_activate, True
         try:
             if rebuild or ids_shown != ids_now:
                 self._store.clear()
@@ -1841,6 +1878,8 @@ class MainDialog(Gtk.Dialog):
                         float(inst.score),
                         below,
                     ])
+                if self._canvas is not None:
+                    self._select_row(self._canvas.active_instance_id)
             else:
                 for row, inst in zip(self._store, self._instances):
                     below = float(inst.score) < threshold
@@ -1851,6 +1890,7 @@ class MainDialog(Gtk.Dialog):
                         row[5] = below
         finally:
             self._suppress_toggle = False
+            self._suppress_activate = suppressed
         self._refresh_count()
 
     def _refresh_count(self) -> None:
@@ -1864,22 +1904,25 @@ class MainDialog(Gtk.Dialog):
         if self._suppress_toggle:
             return
         row = self._store[path]
+        if bool(row[5]):
+            self._set_status("That object is below the score threshold; lower the threshold "
+                             "to tick it.")
+            return
         instance_id = int(row[3])
         visible = not self._is_visible(instance_id)
         self._set_visible(instance_id, visible)
         # Just this row: no rebuild, no scroll jump, the selection stays put.
-        row[0] = visible and not bool(row[5])
+        row[0] = visible
         self._refresh_count()
 
     def _on_row_selected(self, selection: Gtk.TreeSelection) -> None:
+        if self._closed or self._canvas is None or self._suppress_activate:
+            return
         model, tree_iter = selection.get_selected()
-        if tree_iter is None or self._canvas is None:
-            return
-        if getattr(self, "_suppress_activate", False):
-            return
         self._suppress_activate = True
         try:
-            self._canvas.set_active_instance(int(model[tree_iter][3]))
+            self._canvas.set_active_instance(
+                -1 if tree_iter is None else int(model[tree_iter][3]))
         except Exception:  # pragma: no cover
             traceback.print_exc()
         finally:
@@ -1964,21 +2007,23 @@ class MainDialog(Gtk.Dialog):
         The list used to be one-way -- selecting a row activated the canvas
         instance, but clicking an object on the canvas left the list where it
         was, so relating a mask to its score meant scanning sixty rows."""
-        if getattr(self, "_suppress_activate", False):
+        if self._suppress_activate:
             return
+        self._suppress_activate = True
+        try:
+            self._select_row(int(instance_id))
+        finally:
+            self._suppress_activate = False
+
+    def _select_row(self, instance_id: int) -> None:
+        """Select and show the row of ``instance_id``; none if it has no row."""
         selection = self._tree.get_selection()
-        if int(instance_id) < 0:
-            selection.unselect_all()
-            return
         for row in self._store:
-            if int(row[3]) == int(instance_id):
-                self._suppress_activate = True
-                try:
-                    selection.select_path(row.path)
-                    self._tree.scroll_to_cell(row.path, None, False, 0.0, 0.0)
-                finally:
-                    self._suppress_activate = False
+            if int(row[3]) == instance_id:
+                selection.select_path(row.path)
+                self._tree.scroll_to_cell(row.path, None, False, 0.0, 0.0)
                 return
+        selection.unselect_all()
 
     def _on_canvas_visibility(self, _widget: Gtk.Widget, instance_id: int,
                               visible: bool) -> None:
@@ -1991,7 +2036,7 @@ class MainDialog(Gtk.Dialog):
         # canvas, without echoing the change straight back at it.
         if abs(self._mask_scale.get_value() - float(mask_threshold)) > 0.5:
             self._mask_scale.set_value(float(mask_threshold))
-        if abs(self._score_scale.get_value() - float(score_threshold)) > 0.005:
+        if abs(self._score_cut() - float(score_threshold)) > 0.005:
             self._score_scale.set_value(float(score_threshold))
 
     # ------------------------------------------------------------------ #
@@ -2089,7 +2134,7 @@ class MainDialog(Gtk.Dialog):
             contours = self._contours(instances) if options.mode == "paths" else None
             _plugin_log("apply: mode=%s op=%s instances=%s threshold=%d score>=%.2f"
                         % (options.mode, options.selection_op, selected,
-                           options.post.threshold, self._score_scale.get_value()))
+                           options.post.threshold, self._score_cut()))
             applied = outputs_mod.apply_result(
                 self._image,
                 mask_result,
@@ -2244,14 +2289,20 @@ class MainDialog(Gtk.Dialog):
         """Show ``text`` on the status line, with its line breaks folded: the
         label's height is part of the window's minimum height, and the log in
         a start error would push the buttons off the screen.  The tooltip has
-        the lines as they are, or ``detail`` where there is more to say."""
+        the lines as they are, or ``detail`` where there is more to say.
+
+        Error texts quote file names and daemon output.  GTK refuses a lone
+        surrogate and stops at a NUL, so both are replaced.
+        """
         if getattr(self, "_closed", False):
             # Also the launcher's on_event callback, which the handshake can
             # keep queueing for a minute after the window closed.
             return False
+        text, detail = (t.encode("utf-8", "replace").decode("utf-8").replace("\0", "?")
+                        for t in (text, detail or text))
         self._status.set_markup('<span alpha="80%%">%s</span>'
                                 % GLib.markup_escape_text(" ".join(text.split())))
-        self._status.set_tooltip_text(_clip_lines(detail or text))
+        self._status.set_tooltip_text(_clip_lines(detail))
         return False
 
     def _open_setup(self, page: Optional[str] = None) -> None:
@@ -2320,7 +2371,10 @@ class MainDialog(Gtk.Dialog):
         if self._closed or client is not self._client:
             return False  # a prompt or an upload has found out already
         if error is None:
-            return self._on_hello(hello, None)
+            self._on_hello(hello, None)
+            if self._accepted is None and not self._uploading:
+                self._upload_again("Uploading the image to the daemon…")
+            return False
         # Whatever is wrong with it, the launcher finds or starts the right one.
         self._restart_daemon(error, force=True)
         return False
@@ -2408,6 +2462,23 @@ def _hint(text: str) -> Gtk.Label:
     label.set_line_wrap(True)
     label.set_max_width_chars(46)
     return label
+
+def _two_line_label() -> Gtk.Label:
+    label = Gtk.Label()
+    label.set_xalign(0.0)
+    label.set_line_wrap(True)
+    label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    label.set_lines(2)
+    label.set_ellipsize(Pango.EllipsizeMode.END)
+    return label
+
+
+def _scroll_the_panel(widget: Gtk.Widget, _event: Any) -> bool:
+    """Leave the wheel to the scrolled panel ``widget`` is in: on its way
+    down, the panel must not change every setting under the pointer."""
+    widget.stop_emission_by_name("scroll-event")
+    return False
+
 
 def _labelled(text: str, widget: Gtk.Widget) -> Gtk.Box:
     box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)

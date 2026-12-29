@@ -127,6 +127,7 @@ class Procedure:
         self.sensitivity = None          # None == "never set" == GIMP default
         self.arguments = list(self.implicit_arguments)   # (kind, name)
         self.refusals = []
+        self.help = {}                   # argument name -> help text
         self.image_types = None
         self.returns = []
 
@@ -154,7 +155,11 @@ class Procedure:
         self.arguments.append((kind, name))
 
     def add_boolean_argument(self, name, *a): self._arg("bool", name)
-    def add_int_argument(self, name, *a): self._arg("int", name)
+
+    def add_int_argument(self, name, nick, blurb, *a):
+        self._arg("int", name)
+        self.help[name] = blurb
+
     def add_double_argument(self, name, *a): self._arg("double", name)
     def add_string_argument(self, name, *a): self._arg("string", name)
     def add_choice_argument(self, name, *a): self._arg("choice", name)
@@ -212,6 +217,32 @@ class ProcedureDialog:
     def destroy(self): pass
 
 
+class Display:
+    """``current`` is the display this run has, ``None`` for a console GIMP.
+    The tests that open a window have one, whatever machine they run on."""
+
+    current = ":0"
+
+    @staticmethod
+    def name():
+        return Display.current
+
+
+def _ui_init(prog_name):
+    """``gimp_ui_init``: with no display it ends the process, and there is
+    nothing for an ``except Exception`` to catch."""
+    from gi.repository import Gtk
+    if not Display.current and not Gtk.init_check([])[0]:
+        raise SystemExit(1)
+
+
+@pytest.fixture
+def no_display(monkeypatch):
+    from gi.repository import Gtk
+    monkeypatch.setattr(Display, "current", None)
+    monkeypatch.setattr(Gtk, "init_check", lambda argv: (False, argv))
+
+
 def _install_fake_gi(monkeypatch):
     import gi as real_gi
     real_gi.require_version("Gtk", "3.0")
@@ -227,13 +258,14 @@ def _install_fake_gi(monkeypatch):
     gimp.PDBStatusType = PDBStatusType
     gimp.ProcedureConfig = ProcedureConfig
     gimp.Choice = Choice
+    gimp.Display = Display
     gimp.main = lambda *a, **k: None
     gimp.message = lambda *a, **k: None
     gimp.progress_init = gimp.progress_end = gimp.displays_flush = lambda *a, **k: None
     gimp.progress_update = lambda *a, **k: None
 
     gimpui = types.ModuleType("gi.repository.GimpUi")
-    gimpui.init = lambda *a, **k: None
+    gimpui.init = _ui_init
     gimpui.ProcedureDialog = ProcedureDialog
 
     repository = types.ModuleType("gi.repository")
@@ -364,6 +396,52 @@ def test_the_readiness_check_survives_unreadable_settings(entry, monkeypatch):
 
     monkeypatch.setattr(launcher, "configured_remote", boom)
     assert entry["_env_ready"]() is False
+
+
+@pytest.mark.parametrize("name", ["plug-in-sam3-setup", "plug-in-sam3-segment",
+                                  "plug-in-sam3-segment-by-text",
+                                  "plug-in-sam3-segment-by-points"])
+def test_a_window_without_a_display_is_an_error_not_a_crash(entry, no_display, name):
+    entry["_require_setup"].__globals__["_require_setup"] = lambda proc, mode: None
+    ProcedureDialog.instances.clear()
+    proc = entry["Sam3Plugin"]().do_create_procedure(name)
+    if name == "plug-in-sam3-setup":
+        result = proc.run_func(proc, ProcedureConfig(), None)
+    else:
+        result = proc.run_func(proc, RunMode.INTERACTIVE, None, [], ProcedureConfig(), None)
+    assert result[1] == PDBStatusType.EXECUTION_ERROR
+    assert "display" in str(result[2]) and "NONINTERACTIVE" in str(result[2])
+    assert ProcedureDialog.instances == []
+
+
+def test_an_error_without_a_display_becomes_a_message(entry, no_display, monkeypatch):
+    shown = []
+    entry["_show_error"].__globals__["Gimp"].message = shown.append
+    entry["_show_error"]("SAM 3", "It broke.", "Mend it.")
+    assert shown == ["It broke.\n\nMend it."]
+
+
+def test_a_console_gimp_with_a_display_still_opens_windows(entry, monkeypatch):
+    from gi.repository import Gtk
+    monkeypatch.setattr(Display, "current", None)
+    monkeypatch.setattr(Gtk, "init_check", lambda argv: (True, argv))
+    assert entry["_ui_init"]("sam3-gimp") is True
+
+
+def test_a_display_only_gimp_knows_about_is_used(entry, monkeypatch):
+    """``gimp --display=:1``: the environment names none, gimp_ui_init does."""
+    from gi.repository import Gtk
+    monkeypatch.setattr(Display, "current", ":1")
+    monkeypatch.setattr(Gtk, "init_check", lambda argv: (False, argv))
+    assert entry["_ui_init"]("sam3-gimp") is True
+
+
+def test_max_instances_means_something_else_for_points(entry):
+    plugin = entry["Sam3Plugin"]()
+    text = plugin.do_create_procedure("plug-in-sam3-segment-by-text").help["max-instances"]
+    points = plugin.do_create_procedure("plug-in-sam3-segment-by-points").help["max-instances"]
+    assert "crowded scenes" in text
+    assert "alternative" in points and "only the best" in points
 
 
 def test_the_argument_dialog_has_a_setup_button(entry, monkeypatch):

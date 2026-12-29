@@ -9,6 +9,7 @@ Nothing here needs torch, weights, a GPU or GIMP.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import http.client
@@ -18,6 +19,7 @@ import json
 import logging
 import os
 import secrets
+import signal
 import socket
 import sys
 import time
@@ -1103,3 +1105,354 @@ def test_an_upload_refused_before_its_body_is_read_is_not_reset(serve):
         _UNREAD)
     assert data.startswith(b"HTTP/1.1 400") and b'"payload_size_mismatch"' in data
     assert closed and error == 0, "the daemon reset the connection (errno %d)" % error
+
+
+# --------------------------------------------------------------------------- #
+# `sam3gimpd serve` that cannot start says so and lets go of the instance
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def serve_cli(tmp_path, monkeypatch):
+    """Runs ``cli.main(["serve", "--stub", ...])`` in this process, against a
+    data directory of its own, and undoes what it does to the process."""
+    home = tmp_path / "home"
+    monkeypatch.setenv(paths.ENV_HOME, str(home))
+    monkeypatch.setenv(paths.ENV_RUNTIME_FILE, "")       # so that --runtime-file is undone
+    monkeypatch.setattr(Sam3dServer, "_arm_exit_watchdog", lambda self, *a, **k: None)
+    names = [n for n in ("SIGTERM", "SIGINT", "SIGHUP") if hasattr(signal, n)]
+    handlers = {n: signal.getsignal(getattr(signal, n)) for n in names}
+    root = logging.getLogger("sam3gimpd")
+    level, log_handlers = root.level, list(root.handlers)
+
+    def _run(*args):
+        return cli.main(["serve", "--stub", "--no-stderr-log"] + list(args))
+
+    _run.home = home
+    _run.log = lambda: (home / "logs" / "sam3gimpd.log").read_text(encoding="utf-8")
+    yield _run
+    for name, handler in handlers.items():
+        signal.signal(getattr(signal, name), handler)
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+        if handler not in log_handlers:
+            handler.close()
+    for handler in log_handlers:
+        root.addHandler(handler)
+    root.setLevel(level)
+
+
+def _assert_lock_is_free(path):
+    assert path.read_text(encoding="ascii") == ""
+    lock = InstanceLock(path)
+    assert lock.acquire()
+    lock.release()
+
+
+def test_a_daemon_that_cannot_publish_itself_does_not_stay(serve_cli, monkeypatch):
+    """No client can find a daemon without runtime.json, and while it holds the
+    lock none can start another."""
+    def full(path, obj, mode=0o600):
+        raise OSError(errno.ENOSPC, "No space left on device", str(path))
+
+    monkeypatch.setattr(paths, "atomic_write_json", full)
+    # Reached only by a daemon that carries on; do not hang on it.
+    monkeypatch.setattr(Sam3dServer, "wait_closed", lambda self, timeout=None: True)
+    assert serve_cli() == 1
+    assert "cannot write %s" % (serve_cli.home / "runtime.json") in serve_cli.log()
+    _assert_lock_is_free(serve_cli.home / "sam3gimpd.lock")
+
+
+def test_a_lockfile_that_cannot_be_opened_is_not_another_instance(serve_cli, capsys):
+    (serve_cli.home / "sam3gimpd.lock").mkdir(parents=True)
+    assert serve_cli() == 1
+    assert "another" not in capsys.readouterr().err
+    assert "cannot use the instance lock" in serve_cli.log()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fcntl only")
+def test_a_filesystem_without_locks_is_not_another_instance(serve_cli, monkeypatch, capsys):
+    import fcntl
+
+    def no_locks(fd, operation):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", no_locks)
+    assert serve_cli() == 1
+    assert "No locks available" in capsys.readouterr().err
+
+
+def test_a_held_lock_is_still_a_quiet_exit(serve_cli, capsys):
+    serve_cli.home.mkdir()
+    lock = InstanceLock(serve_cli.home / "sam3gimpd.lock")
+    assert lock.acquire()
+    try:
+        assert serve_cli() == 0
+    finally:
+        lock.release()
+    assert "another instance is already running" in capsys.readouterr().err
+
+
+def test_the_windows_lock_error_means_held(tmp_path, monkeypatch):
+    """msvcrt.locking reports a byte another process has locked as EACCES
+    (simulated: the module exists only on Windows)."""
+    def locking(fd, mode, nbytes):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setitem(sys.modules, "msvcrt",
+                        types.SimpleNamespace(locking=locking, LK_NBLCK=2, LK_UNLCK=0))
+    windows = types.SimpleNamespace(**{n: getattr(os, n) for n in dir(os) if n[0] != "_"})
+    windows.name = "nt"
+    monkeypatch.setattr(server_mod, "os", windows)
+    assert InstanceLock(tmp_path / "sam3gimpd.lock").acquire() is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="~ is $HOME on POSIX")
+def test_a_tilde_in_runtime_file_is_expanded(serve_cli, tmp_path, monkeypatch):
+    """No shell expands the ~ in ``--runtime-file=~/x``."""
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.chdir(tmp_path)
+    published = []
+
+    def run(self):
+        published.append(self.runtime_file)
+        self.close()
+        return 0
+
+    monkeypatch.setattr(Sam3dServer, "run", run)
+    assert serve_cli("--runtime-file=~/rt/runtime.json") == 0
+    assert published == [str(tmp_path / "user" / "rt" / "runtime.json")]
+
+
+def test_a_tilde_in_log_file_is_expanded(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    logger = logging.getLogger("sam3gimpd")
+    before = list(logger.handlers)
+    try:
+        written = cli.setup_logging(log_file=os.path.join("~", "logs", "x.log"), stderr=False)
+        assert written == str(tmp_path / "logs" / "x.log") and os.path.exists(written)
+    finally:
+        for handler in list(logger.handlers):
+            if handler not in before:
+                logger.removeHandler(handler)
+                handler.close()
+
+
+# --------------------------------------------------------------------------- #
+# signals: during start-up, under nohup, and Ctrl-C on Windows
+# --------------------------------------------------------------------------- #
+def test_a_shutdown_during_startup_leaves_no_runtime_json(tmp_path, monkeypatch):
+    """SIGTERM while the port is being bound: its handler runs on the thread
+    that is in start(), and the shutdown itself on another."""
+    server = Sam3dServer(engine=StubEngine(latency_scale=0.0), idle_ttl=0.0,
+                         runtime_file=str(tmp_path / "runtime.json"))
+    real = server_mod._HTTPServer
+    bound = []
+
+    def slow_bind(*args, **kwargs):
+        assert server.request_shutdown(grace_ms=0, reason="signal-15")
+        server.wait_closed(timeout=0.5)
+        bound.append(real(*args, **kwargs))
+        return bound[0]
+
+    monkeypatch.setattr(server_mod, "_HTTPServer", slow_bind)
+    try:
+        server.start()
+        assert server.wait_closed(timeout=5.0)
+        assert not (tmp_path / "runtime.json").exists()
+        assert bound[0].fileno() == -1, "the port is still open"
+    finally:
+        bound[0].server_close()
+
+
+def test_starting_after_a_shutdown_serves_nothing(tmp_path):
+    server = Sam3dServer(engine=StubEngine(latency_scale=0.0), idle_ttl=0.0,
+                         runtime_file=str(tmp_path / "runtime.json"))
+    server.close()
+    server.start()
+    assert server._httpd is None
+    assert not (tmp_path / "runtime.json").exists()
+
+
+@pytest.mark.parametrize("name,kept", [("SIGHUP", True), ("SIGINT", True),
+                                       ("SIGTERM", False)])
+def test_an_ignored_signal_stays_ignored(name, kept):
+    """``nohup`` starts the daemon with SIGHUP ignored, so that logging out
+    does not end it.  SIGTERM is how it is stopped, so that always works."""
+    number = getattr(signal, name, None)
+    if number is None:
+        pytest.skip("no %s on this platform" % name)
+    names = [n for n in ("SIGTERM", "SIGINT", "SIGHUP") if hasattr(signal, n)]
+    saved = {n: signal.getsignal(getattr(signal, n)) for n in names}
+    try:
+        signal.signal(number, signal.SIG_IGN)
+        cli._install_signal_handlers(types.SimpleNamespace())
+        for other in names:
+            ignored = signal.getsignal(getattr(signal, other)) == signal.SIG_IGN
+            assert ignored == (kept and other == name), other
+    finally:
+        for other, handler in saved.items():
+            signal.signal(getattr(signal, other), handler)
+
+
+def test_run_never_blocks_without_a_timeout(tmp_path, monkeypatch):
+    """Simulates Windows before Python 3.14, where Ctrl-C reaches the main
+    thread only between two waits, never inside one that has no timeout."""
+    server = Sam3dServer(engine=StubEngine(latency_scale=0.0),
+                         runtime_file=str(tmp_path / "runtime.json"))
+    waits = []
+
+    class Closed:
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            if len(waits) == 3:
+                raise KeyboardInterrupt
+            return len(waits) > 3
+
+    asked = []
+    monkeypatch.setattr(server, "start", lambda: server)
+    monkeypatch.setattr(server, "request_shutdown",
+                        lambda grace_ms, reason: asked.append(reason))
+    monkeypatch.setattr(server, "_closed", Closed())
+    assert server.run() == 0
+    assert asked == ["keyboard-interrupt"]
+    assert None not in waits, waits
+
+
+# --------------------------------------------------------------------------- #
+# a damaged runtime.json or weights.json is a stale one
+# --------------------------------------------------------------------------- #
+def test_json_that_is_not_utf8_reads_as_none(tmp_path):
+    target = tmp_path / "weights.json"
+    for data in (b'{"local_path": "/data/mod\xe8les"}', '{"port": 1}'.encode("utf-16")):
+        target.write_bytes(data)
+        assert paths.read_json(target) is None
+
+
+@pytest.mark.parametrize("content", [
+    b"\xff\xfe{\x00",
+    b'{"port": 1, "token": "t", "pid": "abc"}',
+    b'{"port": 1, "token": "t", "pid": 1e999}',
+    b'{"port": "http", "token": "t", "pid": %d}' % os.getpid(),
+    b'{"port": null, "token": "t", "pid": %d}' % os.getpid(),
+    b'{"port": 99999999, "token": "t", "pid": %d}' % os.getpid(),
+], ids=["not-utf8", "pid-word", "pid-infinite", "port-word", "port-null", "port-too-big"])
+def test_doctor_survives_a_damaged_runtime_json(tmp_path, monkeypatch, capsys, content):
+    runtime = tmp_path / "runtime.json"
+    runtime.write_bytes(content)
+    monkeypatch.setenv(paths.ENV_RUNTIME_FILE, str(runtime))
+    monkeypatch.setattr(cli, "_probe_engine", dict)
+    assert cli.main(["doctor"]) == 0
+    daemon = json.loads(capsys.readouterr().out)["daemon"]
+    assert daemon is None or (daemon["reachable"] is False and daemon["reason"])
+
+
+# --------------------------------------------------------------------------- #
+# requests that go wrong before or while they are read
+# --------------------------------------------------------------------------- #
+def test_a_malformed_request_target_gets_the_json_envelope(serve):
+    server = serve()
+    head = "HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\n" % server.token
+    data = _exchange(server.port, (
+        "GET http://[ %s\r\nGET /hello %sConnection: close\r\n\r\n"
+        % (head, head)).encode("ascii"))
+    status, headers, rest = _parse_response(data)
+    assert status == 400, data[:200]
+    length = int(headers["content-length"])
+    assert json.loads(rest[:length])["error"]["code"] == ErrorCode.BAD_REQUEST
+    assert _parse_response(rest[length:])[0] == 200         # the connection goes on
+    # Without the token it is refused, and its connection closed, like any other.
+    _assert_envelope(_exchange(server.port, b"GET http://[ HTTP/1.1\r\n\r\n"),
+                     401, ErrorCode.UNAUTHORIZED)
+
+
+def test_a_connection_windows_aborts_is_not_an_internal_error(serve, monkeypatch, caplog):
+    """WinError 10053 is a ConnectionAbortedError, which POSIX sockets hardly
+    ever raise; here the body read raises it."""
+    caplog.set_level(logging.DEBUG, logger="sam3gimpd")
+
+    def aborted(self, length):
+        raise ConnectionAbortedError(10053, "An established connection was aborted")
+
+    monkeypatch.setattr(server_mod.Sam3dHandler, "_read_exactly", aborted)
+    server = serve()
+    data = _exchange(server.port, (
+        "POST /shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\n"
+        "Content-Length: 2\r\n\r\n{}" % server.token).encode("ascii"))
+    assert data == b""
+    assert server.last_error is None
+    assert not any("unhandled error" in r.getMessage() for r in caplog.records)
+
+
+# --------------------------------------------------------------------------- #
+# time asleep is not idle time
+# --------------------------------------------------------------------------- #
+class _SleptClock:
+    """The ``time`` module after the machine slept ``offset`` s, on a platform
+    whose monotonic clock counts that, as Windows' does."""
+
+    def __init__(self, offset: float) -> None:
+        self.offset = offset
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.offset
+
+
+def test_a_suspend_does_not_end_the_daemon(serve, monkeypatch):
+    monkeypatch.setattr(server_mod, "MONITOR_TICK_S", 0.05)
+    server = serve(idle_ttl=1800.0)
+    monkeypatch.setattr(server_mod, "time", _SleptClock(8 * 3600.0))
+    assert not server.wait_closed(timeout=0.5), server.exit_reason
+    assert server.status().idle_seconds < 60.0
+
+
+def test_the_idle_ttl_still_counts_the_time_before_a_suspend(serve, monkeypatch):
+    monkeypatch.setattr(server_mod, "MONITOR_TICK_S", 0.05)
+    server = serve(idle_ttl=1800.0)
+    server.last_request_at -= 1795.0
+    monkeypatch.setattr(server_mod, "time", _SleptClock(8 * 3600.0))
+    assert not server.wait_closed(timeout=0.3), server.exit_reason
+    server.last_request_at -= 5.0
+    assert server.wait_closed(timeout=5.0)
+    assert server.exit_reason == "idle-timeout"
+
+
+# --------------------------------------------------------------------------- #
+# a result counts as received once its whole frame is out
+# --------------------------------------------------------------------------- #
+def test_only_a_delivered_frame_counts_as_received(serve, monkeypatch):
+    server = serve(BigFrameEngine(count=12))
+    job_id = _finished_big_job(server)              # polled with meta=1: no frame yet
+    assert server.jobs.get(job_id).fetched is False
+    with monkeypatch.context() as patch:
+        patch.setattr(server_mod, "REQUEST_IO_TIMEOUT_S", 0.2)
+        sock = _request_job(server, job_id, rcvbuf=16384)
+        try:                                        # reads nothing: the write times out
+            assert _eventually(lambda: server._httpd.active_connections == 0)
+        finally:
+            sock.close()
+    assert server.jobs.get(job_id).fetched is False
+    client = Client(server)
+    try:
+        assert client.raw("GET", "/jobs/%s" % job_id)[0] == 200
+        assert _eventually(lambda: server.jobs.get(job_id).fetched)
+    finally:
+        client.close()
+
+
+def test_a_job_retired_while_it_is_being_answered_is_a_404(serve, monkeypatch):
+    server = serve()
+    client = Client(server)
+    try:
+        _, accepted, _ = client.upload(32, 24)
+        status, job = client.json("POST", "/images/%s/text" % accepted["image_id"],
+                                  {"request_id": "r", "text": "sky"})
+        assert status == 202
+        client.settle(job["job_id"])
+        monkeypatch.setattr(server.jobs, "get", lambda job_id: None)
+        status, body = client.json("GET", "/jobs/%s" % job["job_id"])
+        assert status == 404 and body["error"]["code"] == ErrorCode.JOB_NOT_FOUND
+    finally:
+        client.close()

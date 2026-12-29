@@ -141,6 +141,11 @@ class TorchProbe:
     transformers_available: bool = False
     transformers_version: Optional[str] = None
     sam3_classes_available: bool = False
+    #: Imported, not just found: a torchvision built for another torch is
+    #: installed and still fails to load.
+    torchvision_available: bool = False
+    torchvision_version: Optional[str] = None
+    torchvision_error: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -161,6 +166,9 @@ class TorchProbe:
             "transformers_available": self.transformers_available,
             "transformers_version": self.transformers_version,
             "sam3_classes_available": self.sam3_classes_available,
+            "torchvision_available": self.torchvision_available,
+            "torchvision_version": self.torchvision_version,
+            "torchvision_error": self.torchvision_error,
         }
 
 
@@ -221,6 +229,13 @@ def probe_torch(refresh: bool = False) -> TorchProbe:
                 probe.mps_available = bool(mps is not None and mps.is_available())
             except Exception:
                 probe.mps_available = False
+            try:
+                import torchvision  # noqa: PLC0415
+            except Exception as exc:
+                probe.torchvision_error = "%s: %s" % (type(exc).__name__, exc)
+            else:
+                probe.torchvision_available = True
+                probe.torchvision_version = getattr(torchvision, "__version__", None)
 
         if _installed("transformers"):
             probe.transformers_available = True
@@ -735,6 +750,11 @@ class ModelManager:
                            + (" (%s)" % probe.error if probe.error else ""))
         if not probe.transformers_available:
             return False, "transformers is not installed in the daemon's environment"
+        if not probe.torchvision_available:
+            return False, ("torchvision, which SAM 3's processors need, is missing from the "
+                           "daemon's environment or does not match its torch"
+                           + (" (%s)" % probe.torchvision_error
+                              if probe.torchvision_error else ""))
         if weights is None:
             weights = weights_available(self.model_id)
         if not weights:
@@ -811,6 +831,7 @@ class ModelManager:
         else:
             d["torch_available"] = _installed("torch")
             d["transformers_available"] = _installed("transformers")
+            d["torchvision_available"] = _installed("torchvision")
         return d
 
     def memory(self) -> Dict[str, Any]:
@@ -819,7 +840,8 @@ class ModelManager:
         VRAM is ``None`` unless a finished probe found CUDA -- this never
         starts a probe or initialises CUDA itself.  :meth:`describe` includes
         it while a model is resident, which is how ``/status`` can answer the
-        two-engines-duplicate-the-backbone question of ``DESIGN.md`` §7.
+        two-engines-duplicate-the-backbone question of ``DESIGN.md`` §7.  The
+        figures are the selected card's: ``cuda:1`` is not torch's default.
         """
         out: Dict[str, Any] = {"rss_bytes": _rss_bytes(),
                                "vram_total": None, "vram_free": None}
@@ -829,11 +851,12 @@ class ModelManager:
         try:
             import torch  # noqa: PLC0415
 
-            free, total = torch.cuda.mem_get_info()
+            index = _cuda_index(self._device)
+            free, total = torch.cuda.mem_get_info(index)
             out["vram_free"] = int(free)
             out["vram_total"] = int(total)
-            out["vram_reserved"] = int(torch.cuda.memory_reserved())
-            out["vram_allocated"] = int(torch.cuda.memory_allocated())
+            out["vram_reserved"] = int(torch.cuda.memory_reserved(index))
+            out["vram_allocated"] = int(torch.cuda.memory_allocated(index))
         except Exception as exc:
             out["vram_error"] = "%s: %s" % (type(exc).__name__, exc)
         return out

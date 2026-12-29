@@ -302,6 +302,12 @@ def _override_path(value: str) -> str:
         return _spelled(value)
 
 
+def _absolute(path: str) -> str:
+    """``path`` for the daemon, which runs in another directory than ours: a
+    relative ``SAM3_GIMP_HOME`` would name another place there."""
+    return str(pathlib.Path(path).absolute())
+
+
 def base_dir() -> str:
     """Root of everything the project owns on disk (``API.md`` §3.1).
 
@@ -595,7 +601,8 @@ def set_configured_remote(url: Optional[str], token: Optional[str] = None) -> No
     """Record (or with ``None`` forget) the remote daemon.
 
     Raises :class:`ValueError` carrying :func:`remote_url_error`'s reason for
-    an address that cannot work.  The token is stored, never logged.
+    an address that cannot work, or for a token that cannot be sent.  The token
+    is stored, never logged or quoted.
     """
     data = read_settings()
     if not url:
@@ -605,8 +612,12 @@ def set_configured_remote(url: Optional[str], token: Optional[str] = None) -> No
         problem = remote_url_error(url)
         if problem:
             raise ValueError(problem)
+        token = (token or "").strip()
+        if not _client_module().valid_token(token):
+            raise ValueError("the token has a line break or another character that cannot be "
+                             "sent; copy it again from that machine's runtime.json")
         data["remote_url"] = url.strip()
-        data["remote_token"] = (token or "").strip()
+        data["remote_token"] = token
     write_settings(data)
 
 
@@ -686,20 +697,53 @@ def ensure_layout() -> Dict[str, str]:
     return layout
 
 
-def daemon_environ(base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+def _drop_appimage_libraries(env: Dict[str, str]) -> None:
+    """Take the libraries of GIMP's own AppImage out of a child's environment.
+
+    The AppImage preloads them and puts them first on the search path, which
+    any program started from the plug-in inherits.  They need the C library
+    they are bundled with, so on an older system no such program starts.
+    Entries from elsewhere are the user's and stay.
+    """
+    appdir = env.get("APPDIR")
+    if not appdir:
+        return
+    inside = appdir.rstrip("/") + "/"
+    for name in ("LD_PRELOAD", "LD_LIBRARY_PATH"):
+        kept = [p for p in env.pop(name, "").split(":") if p and not (p + "/").startswith(inside)]
+        if kept:
+            env[name] = ":".join(kept)
+
+
+def daemon_environ(base: Optional[Dict[str, str]] = None,
+                   keep_pythonpath: Optional[bool] = None) -> Dict[str, str]:
     """Environment for the detached child (``API.md`` §13).
 
     Pins the HuggingFace cache inside our base directory so the Doctor panel can
     show and clear it, silences progress bars in a process whose stderr is a log
     file, and passes ``SAM3_GIMP_HOME`` through so the child agrees with us
     about where ``runtime.json`` goes.
+
+    ``PYTHONHOME`` and ``PYTHONPATH`` stay behind.  Some GIMP builds set them
+    for the Python they bundle, and an interpreter of another version cannot
+    even start with that one's standard library.  ``PYTHONPATH`` is kept with
+    ``keep_pythonpath``, by default when ``SAM3D_COMMAND`` is set: there it is
+    how a developer's command finds a source tree.
     """
     env = dict(os.environ if base is None else base)
-    env.setdefault("HF_HOME", hf_home())
+    if keep_pythonpath is None:
+        keep_pythonpath = bool(env.get(ENV_COMMAND))
+    env.pop("PYTHONHOME", None)
+    if not keep_pythonpath:
+        env.pop("PYTHONPATH", None)
+    _drop_appimage_libraries(env)
+    env.setdefault("HF_HOME", _absolute(hf_home()))
     env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     env["PYTHONUNBUFFERED"] = "1"
-    env[ENV_HOME] = base_dir()
+    env[ENV_HOME] = _absolute(base_dir())
+    if env.get(ENV_RUNTIME_FILE):
+        env[ENV_RUNTIME_FILE] = _absolute(_override_path(env[ENV_RUNTIME_FILE]))
     return env
 
 
@@ -764,6 +808,21 @@ def read_runtime_info(path: Optional[str] = None) -> Optional[Dict[str, Any]]:
     return _client_module().read_runtime_json(path or runtime_file())
 
 
+def _same_daemon(info: Dict[str, Any], other: Dict[str, Any]) -> bool:
+    """Do two ``runtime.json`` contents describe one run of the daemon?"""
+    return info.get("pid") == other.get("pid") and info.get("token") == other.get("token")
+
+
+def _is_news(info: Optional[Dict[str, Any]], judged: Optional[Dict[str, Any]]) -> bool:
+    """Is ``info`` a usable ``runtime.json`` other than ``judged``, the one found
+    unusable before the spawn (``None`` if there was none)?
+
+    Told by its contents, not by the file's age: FAT rounds mtimes down to 2 s,
+    and the clock may be set back while the daemon starts.
+    """
+    return info is not None and (judged is None or not _same_daemon(info, judged))
+
+
 def delete_runtime_file(path: Optional[str] = None,
                         expect: Optional[Dict[str, Any]] = None) -> bool:
     """Remove a stale handshake file.  True when it is gone afterwards.
@@ -781,9 +840,7 @@ def delete_runtime_file(path: Optional[str] = None,
     target = path or runtime_file()
     if expect is not None:
         current = read_runtime_info(target)
-        if current is not None and (
-                current.get("pid") != expect.get("pid")
-                or current.get("token") != expect.get("token")):
+        if current is not None and not _same_daemon(current, expect):
             return False
     try:
         os.remove(target)
@@ -1306,6 +1363,17 @@ def _posix_process_details(pid: int) -> Tuple[Optional[List[str]], Optional[floa
     return command.split(), (None if elapsed is None else time.time() - elapsed)
 
 
+def _process_details(pid: int) -> Tuple[Optional[List[str]], Optional[str], Optional[float]]:
+    """``(argv, image path, creation time)``, each ``None`` if it cannot be read."""
+    if platform_key() == "windows":
+        try:
+            return _win_process_details(pid)
+        except Exception:  # noqa: BLE001 -- unknown, never a crash
+            return None, None, None
+    argv, created = _posix_process_details(pid)
+    return argv, None, created
+
+
 def _parse_ps_etime(text: str) -> Optional[float]:
     """``ps -o etime`` -- ``[[dd-]hh:]mm:ss`` -- in seconds."""
     try:
@@ -1382,22 +1450,14 @@ def _daemon_process(pid: Optional[int], not_after: Optional[float]) -> Optional[
     owned = pid_owned(pid)
     if owned is False:
         return False
-    if platform_key() == "windows":
-        try:
-            argv, image, created = _win_process_details(pid)
-        except Exception:  # noqa: BLE001
-            return None
-        if argv is not None:
-            verdict: Optional[bool] = _is_daemon_argv(argv)
-        elif image:
-            # No command line (older Windows): the image being an interpreter
-            # we would have spawned is the best evidence there is.
-            verdict = True if os.path.normcase(image) in _spawn_interpreters() else None
-        else:
-            verdict = None
-    else:
-        argv, created = _posix_process_details(pid)
-        verdict = None if argv is None else _is_daemon_argv(argv)
+    argv, image, created = _process_details(pid)
+    verdict: Optional[bool] = None
+    if argv is not None:
+        verdict = _is_daemon_argv(argv)
+    elif image and os.path.normcase(image) in _spawn_interpreters():
+        # No command line (older Windows): the image being an interpreter
+        # we would have spawned is the best evidence there is.
+        verdict = True
     if verdict is not True:
         return verdict
     if not_after is not None:
@@ -1406,6 +1466,59 @@ def _daemon_process(pid: Optional[int], not_after: Optional[float]) -> Optional[
         if created > not_after + START_TIME_SLACK_S:
             return False
     return True if owned else None
+
+
+def _runtime_file_option(argv: Sequence[str]) -> Optional[str]:
+    """The value of ``--runtime-file`` in a ``sam3gimpd serve`` command line.
+
+    In any spelling argparse takes: ``--runtime-file=PATH``, or shortened.
+    ``ps`` does not say where an argument with spaces ends, so the value runs
+    up to the next option.
+    """
+    found = None
+    for i, arg in enumerate(argv):
+        name, equals, value = arg.partition("=")
+        if len(name) < 3 or not "--runtime-file".startswith(name):
+            continue
+        words = [value] if equals else []
+        for word in argv[i + 1:]:
+            if word.startswith("--"):
+                break
+            words.append(word)
+        found = " ".join(words)
+    return found
+
+
+def _daemon_runtime_file(pid: int) -> Optional[str]:
+    """The ``runtime.json`` that ``pid``, a daemon holding our lock, serves
+    through, or ``None`` if that cannot be told.
+
+    Its ``--runtime-file``; else the ``SAM3D_RUNTIME_FILE`` it was started
+    with; else the one beside the lockfile.
+    """
+    argv = _process_details(pid)[0]
+    if argv is None:
+        return None
+    path = _runtime_file_option(argv)
+    if path is None:
+        try:
+            with open("/proc/%d/environ" % pid, "rb") as fh:
+                variables = fh.read().split(b"\0")
+            prefix = os.fsencode(ENV_RUNTIME_FILE + "=")
+            path = next((_override_path(os.fsdecode(v[len(prefix):])) for v in variables
+                         if v.startswith(prefix) and v != prefix), "")
+        except OSError:
+            if "--no-stderr-log" not in argv:
+                return None
+            path = runtime_file()   # started by this launcher, so with our environment
+    if not path:
+        return os.path.join(base_dir(), "runtime.json")
+    if not os.path.isabs(path):
+        try:
+            path = os.path.join(os.readlink("/proc/%d/cwd" % pid), path)
+        except OSError:
+            return None
+    return path
 
 
 def _mtime(path: str) -> Optional[float]:
@@ -1604,8 +1717,10 @@ def terminate_zombie_daemon(pid: int, note: Callable[[str, str], None],
     serve`` process of this user created no later than the lockfile was
     written; it has held the lock for at least ``min_lock_age`` seconds
     (default :data:`COLD_START_BUDGET`); and it does not answer an
-    identity-checked ``/hello`` via ``runtime_path``.  Its ``runtime.json`` is
-    removed afterwards only if it still describes that daemon.
+    identity-checked ``/hello``, neither via ``runtime_path`` nor via the
+    ``runtime.json`` it was itself told to use (a daemon started by hand may
+    serve other clients through one we never look at).  Its ``runtime.json``
+    is removed afterwards only if it still describes that daemon.
     """
     rt_path = runtime_path or runtime_file()
     budget = COLD_START_BUDGET if min_lock_age is None else float(min_lock_age)
@@ -1614,16 +1729,26 @@ def terminate_zombie_daemon(pid: int, note: Callable[[str, str], None],
     if reason:
         note("zombie", "leaving pid %s alone: %s" % (pid, reason))
         return False
-    info = read_runtime_info(rt_path)
-    if info and int(info.get("pid") or 0) == pid:
-        client_mod = _client_module()
+    own_path = _daemon_runtime_file(pid)
+    if own_path is None:
+        note("zombie", "leaving pid %d alone: it cannot be told which runtime.json it "
+                       "serves through" % pid)
+        return False
+    published = {}
+    for path in (own_path, rt_path):
+        info = read_runtime_info(path)
+        if info and int(info.get("pid") or 0) == pid:
+            published[path] = info
+    client_mod = _client_module()
+    for path, info in published.items():
         c = None
         try:
             c = client_mod.Sam3Client.from_runtime_info(
                 info, connect_timeout=HELLO_CONNECT_TIMEOUT, read_timeout=HELLO_READ_TIMEOUT)
             # Only an answer carrying a valid identity proof counts as serving.
             c.hello(check=False, timeout=HELLO_READ_TIMEOUT)
-            note("zombie", "pid %d holds the lock and answers /hello; not a zombie" % pid)
+            note("zombie", "pid %d holds the lock and answers /hello (%s); not a zombie"
+                 % (pid, path))
             return False
         except client_mod.DaemonIdentityError as exc:
             if not exc.predates_proof:
@@ -1642,9 +1767,10 @@ def terminate_zombie_daemon(pid: int, note: Callable[[str, str], None],
          % (pid, age))
     if not _end_process(pid, note, wait):
         return False
-    if info and int(info.get("pid") or 0) == pid:
-        delete_runtime_file(rt_path, expect=info)
+    for path, info in published.items():
+        delete_runtime_file(path, expect=info)
     return True
+
 
 def build_command(
     *,
@@ -1691,7 +1817,7 @@ def build_command(
         else:
             script = sam3d_executable()
             if os.path.isfile(script) and platform_key() != "windows":
-                prefix = [script]
+                prefix = [_absolute(script)]
             else:
                 python = _python_for_spawn()
                 if not python:
@@ -1703,7 +1829,7 @@ def build_command(
                         "PyTorch install you already have."
                         % venv_python()
                     )
-                prefix = [python, "-m", "sam3gimpd"]
+                prefix = [_absolute(python), "-m", "sam3gimpd"]
 
     argv = list(prefix)
     if "serve" not in argv:
@@ -2073,7 +2199,7 @@ def find_or_spawn(
         5  ACCEPTED
         6  t0 = time()
         7  launch detached, never wait()
-        8  poll every 100 ms for a fresh runtime.json, up to `timeout`
+        8  poll every 100 ms for another runtime.json, up to `timeout`
              child exits 0 ("another instance holds the lock", §3.4)
                                                   -> keep polling for the holder's
                                                      runtime.json until `timeout`
@@ -2120,23 +2246,23 @@ def find_or_spawn(
     remote = configured_remote() if not command and not os.environ.get(ENV_COMMAND) else None
     if remote is not None:
         r_host, r_port, r_token = remote
-        c = client_mod.Sam3Client(r_host, r_port, r_token,
-                                  connect_timeout=connect_timeout,
-                                  read_timeout=client_read_timeout)
+        c = None
         try:
+            c = client_mod.Sam3Client(r_host, r_port, r_token,
+                                      connect_timeout=connect_timeout,
+                                      read_timeout=client_read_timeout)
             hello = c.hello(check=True, timeout=read_timeout)
         except Exception as exc:
-            try:
+            if c is not None:
                 c.close()
-            except Exception:
-                pass
             raise SpawnError(
-                "The remote daemon at %s did not answer: %s\n\n"
+                "The remote daemon at http://%s:%d did not answer: %s\n\n"
                 "Check that sam3gimpd is serving there with --host 0.0.0.0, "
                 "that the port is reachable, that the token in Setup matches "
                 "its runtime.json, and that it is the version that ships with "
                 "this plug-in. Clear the remote address in Setup to go back "
-                "to a local daemon." % (c.base_url, exc))
+                "to a local daemon."
+                % ("[%s]" % r_host if ":" in r_host else r_host, r_port, exc))
         _note("remote", "using the daemon at %s" % c.base_url)
         return LaunchResult(
             client=c,
@@ -2250,21 +2376,25 @@ def find_or_spawn(
             cache_size=cache_size,
             device=device,
             log_level=log_level,
-            runtime_path=runtime_path,
+            # Always named: it tells whoever meets this process holding the
+            # lock which file it serves through (terminate_zombie_daemon).
+            runtime_path=_absolute(rt_path),
             command=command,
             extra_args=extra_args,
         )
         t0 = time.time()
         _note("spawn", " ".join(argv))
-        child_pid = spawn_daemon(argv)
+        # An explicit command is a developer's, like SAM3D_COMMAND; and what
+        # makes sam3gimpd importable here may be the PYTHONPATH.
+        own = os.path.dirname(argv[0]) == os.path.dirname(sys.executable or "")
+        child_pid = spawn_daemon(argv, env=daemon_environ(
+            keep_pythonpath=bool(command or os.environ.get(ENV_COMMAND) or own)))
         last_spawn_at = t0
         _note("spawn", "child pid %d, waiting for %s" % (child_pid, rt_path))
         proc = _spawned_proc(child_pid)
 
-        # Step 8: poll for a runtime.json newer than t0.  The 1 s slack absorbs
-        # coarse filesystem timestamps (FAT/exFAT on Windows has 2 s
-        # granularity for mtime, so this is deliberately generous).
-        if _wait_for_runtime(rt_path, t0 - 1.0, wait, poll_interval, _note, proc=proc):
+        # Step 8: poll for a runtime.json other than the one judged above.
+        if _wait_for_runtime(rt_path, info, wait, poll_interval, _note, proc=proc):
             continue    # loop back to step 3
         code = None
         if proc is not None:
@@ -2286,7 +2416,7 @@ def find_or_spawn(
         # A clean, immediate exit is §3.4: "another instance holds the lock".
         # That instance is usually a daemon still starting -- another dialog's,
         # or our own previous attempt's -- so wait for *its* runtime.json.
-        state, holder = _await_lock_holder(rt_path, t0 - 1.0, t0 + wait, poll_interval,
+        state, holder = _await_lock_holder(rt_path, info, t0 + wait, poll_interval,
                                            _note, child_pid)
         if state == "published":
             continue
@@ -2304,7 +2434,8 @@ def find_or_spawn(
         raise DaemonStartTimeout(
             "another sam3gimpd (pid %s) holds the instance lock but has not published %s "
             "after %.0f s. It is most likely still starting -- the first start after an "
-            "install or a reboot can take minutes -- so try again shortly."
+            "install or a reboot can take minutes -- so try again shortly. If it was "
+            "started by hand with a --runtime-file of its own, stop it first."
             % (holder, rt_path, max(0.0, time.time() - t0)),
             tail_log(), argv,
         )
@@ -2312,13 +2443,13 @@ def find_or_spawn(
 
 def _wait_for_runtime(
     path: str,
-    min_mtime: float,
+    judged: Optional[Dict[str, Any]],
     timeout: float,
     poll_interval: float,
     note: Callable[[str, str], None],
     proc: Any = None,
 ) -> bool:
-    """Poll for a parseable ``runtime.json`` at least as new as ``min_mtime``.
+    """Poll for a valid ``runtime.json`` other than ``judged`` (:func:`_is_news`).
 
     ``proc`` is the child we just spawned, when we have it.  A daemon that dies
     on startup -- the wrong interpreter, a missing module, an import error --
@@ -2329,16 +2460,10 @@ def _wait_for_runtime(
     """
     deadline = time.time() + float(timeout)
     reported = False
-    client_mod = _client_module()
     grace = True
     while time.time() < deadline:
-        try:
-            mtime = os.path.getmtime(path)
-        except OSError:
-            mtime = None
-        if mtime is not None and mtime >= min_mtime:
-            if client_mod.read_runtime_json(path) is not None:
-                return True
+        if _is_news(read_runtime_info(path), judged):
+            return True
         if proc is not None:
             try:
                 status = proc.poll()
@@ -2354,14 +2479,12 @@ def _wait_for_runtime(
             reported = True
         time.sleep(poll_interval)
     # One last look: the daemon may have written the file in the final tick.
-    return client_mod.read_runtime_json(path) is not None and (
-        os.path.exists(path) and os.path.getmtime(path) >= min_mtime
-    )
+    return _is_news(read_runtime_info(path), judged)
 
 
 def _await_lock_holder(
     rt_path: str,
-    min_mtime: float,
+    judged: Optional[Dict[str, Any]],
     deadline: float,
     poll_interval: float,
     note: Callable[[str, str], None],
@@ -2373,8 +2496,8 @@ def _await_lock_holder(
     ``(state, holder_pid)``:
 
     ``"published"``
-        a ``runtime.json`` appeared -- the holder's, or any newer than
-        ``min_mtime``; go back to step 3 and judge it there.
+        a ``runtime.json`` appeared -- the holder's, or any other than
+        ``judged``; go back to step 3 and judge it there.
     ``"released"``
         for :data:`LOCK_SETTLE_S` the lockfile named nobody alive, or only a
         process that is verifiably not a sam3gimpd daemon (a crashed daemon's
@@ -2387,7 +2510,6 @@ def _await_lock_holder(
         Whether it is then ended is :func:`terminate_zombie_daemon`'s decision,
         not this function's.
     """
-    client_mod = _client_module()
     ours: Dict[int, Optional[bool]] = {}
     took_lock: Dict[int, Optional[bool]] = {}
     unclaimed_since: Optional[float] = None
@@ -2396,8 +2518,8 @@ def _await_lock_holder(
     while True:
         now = time.time()
         holder = lock_holder_pid()
-        info = client_mod.read_runtime_json(rt_path)
-        if info is not None and (info.get("pid") == holder or (_mtime(rt_path) or 0.0) >= min_mtime):
+        info = read_runtime_info(rt_path)
+        if info is not None and (info.get("pid") == holder or _is_news(info, judged)):
             return "published", holder
         claimed = False
         if holder is not None and holder != child_pid and pid_alive(holder):

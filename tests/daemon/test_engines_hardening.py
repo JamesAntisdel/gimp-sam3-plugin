@@ -9,7 +9,9 @@ torch in ``test_engines.py``, loaded here by path because the suite runs in
 from __future__ import annotations
 
 import hashlib
+import importlib.machinery
 import importlib.util
+import json
 import logging
 import math
 import os
@@ -75,7 +77,8 @@ def fake_torch(monkeypatch):
     np = pytest.importorskip("numpy")
     monkeypatch.setattr(modelmgr, "_PROBE",
                         modelmgr.TorchProbe(available=True, version="0.0-fake",
-                                            transformers_available=True))
+                                            transformers_available=True,
+                                            torchvision_available=True))
     torch, modules = TE._make_fake_torch(np)
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -514,6 +517,64 @@ class TestNonFinitePrompts:
         assert engine.mgr.fp32_fallback is False
 
 
+class TestCoordinatePrecision:
+    """bfloat16 steps by 4 px from 512 up, so a half-precision tracker still
+    takes its coordinates in float32; it normalises them before it casts."""
+
+    @pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+    @pytest.mark.parametrize("state", [{}, {"reject_embeddings": True}],
+                             ids=["cached", "from-pixels"])
+    def test_clicks_and_boxes_reach_a_half_precision_tracker_unrounded(
+            self, fake_torch, make_rgb, dtype, state):
+        image = ImageData("c" * 32, 1000, 800, make_rgb(1000, 800, seed=1))
+        engine, _loads, models = _engine(fake_torch, dtype, state=state)
+        engine.prompt_points(_encoded(image), PointPrompt(
+            request_id="r", points=[Point(517.25, 701.5, 1)], box=[513.0, 601.0, 527.0, 703.0]))
+        call = models[0].forward_calls[-1]
+        assert ("pixel_values" in call) is bool(state)
+        assert call["input_points"].tolist() == [[[[517.25, 701.5]]]]
+        assert call["input_boxes"].tolist() == [[[513.0, 601.0, 527.0, 703.0]]]
+
+
+# --------------------------------------------------------------------------- #
+# text longer than the text encoder reads
+# --------------------------------------------------------------------------- #
+class _TokenizingSam3Processor(TE._FakeSam3Processor):
+    """One token per word, between a start and an end marker."""
+
+    def tokenizer(self, text):
+        return {"input_ids": [0] + [1] * len(text.split()) + [2]}
+
+
+class _ShortTextSam3(TE._FakeSam3):
+    config = types.SimpleNamespace(
+        text_config=types.SimpleNamespace(max_position_embeddings=32))
+
+
+class TestTokenLimit:
+    def _engine(self, fake_torch):
+        return _engine(fake_torch, sam3=_ShortTextSam3, pcs_processor=_TokenizingSam3Processor)
+
+    def test_text_over_the_limit_is_a_bad_request_before_the_image_is_encoded(
+            self, fake_torch, image_data):
+        engine, _loads, models = self._engine(fake_torch)
+        stages = []
+        with pytest.raises(ApiError) as info:
+            engine.prompt_text(_encoded(image_data),
+                               TextPrompt(request_id="r", text="x " * 31),
+                               lambda _p, stage: stages.append(stage))
+        assert info.value.code == ErrorCode.BAD_REQUEST
+        assert info.value.detail == {"tokens": 33, "max_tokens": 32}
+        assert models[0].vision_calls == 0 and models[0].forward_calls == []
+        assert set(stages) == {engine_base.Stage.LOADING_MODEL}
+
+    def test_text_at_the_limit_is_accepted(self, fake_torch, image_data):
+        engine, _loads, _models = self._engine(fake_torch)
+        result = engine.prompt_text(_encoded(image_data),
+                                    TextPrompt(request_id="r", text="x " * 30))
+        assert result.instances
+
+
 # --------------------------------------------------------------------------- #
 # PCS upsamples only what can reach the wire, a chunk at a time
 # --------------------------------------------------------------------------- #
@@ -565,6 +626,40 @@ class TestPcsUpsamplesOnlyWhatItReturns:
         # Four queries pass a threshold of 0; one is wanted, and one more
         # decides whether the result was truncated.
         assert sum(engine_upsamples) <= 2, engine_upsamples
+
+    def test_the_processor_upsamples_nothing(self, fake_torch, image_data, monkeypatch):
+        """Given ``target_sizes`` it would upsample every query it keeps."""
+        functional = sys.modules["torch.nn.functional"]
+        real = functional.interpolate
+        masks_upsampled = []
+
+        def _spy(t, size=None, **kw):
+            masks_upsampled.append(int(t.shape[0]) * int(t.shape[1]))
+            return real(t, size=size, **kw)
+
+        monkeypatch.setattr(functional, "interpolate", _spy)
+        engine, _loads, _models = _engine(fake_torch, sam3=_ManyQuerySam3)
+        enc = engine.encode_image(image_data)
+        engine.prompt_text(enc, TextPrompt(request_id="r", text="cat", score_threshold=0.0,
+                                           max_instances=1))
+        assert sum(masks_upsampled) <= 2, masks_upsampled
+
+    def test_the_binarised_fallback_is_binarised_at_canvas_size(self, fake_torch,
+                                                                image_data):
+        """Guard: a mask binarised at the model's size and then upsampled would
+        have blurred, blocky edges."""
+        class _KeepsFewer(TE._FakeSam3Processor):
+            def post_process_instance_segmentation(self, outputs, threshold=0.5, **kw):
+                return super().post_process_instance_segmentation(
+                    outputs, threshold=max(threshold, 0.9), **kw)
+
+        engine, _loads, _models = _engine(fake_torch, pcs_processor=_KeepsFewer)
+        enc = engine.encode_image(image_data)
+        result = engine.prompt_text(enc, TextPrompt(request_id="r", text="cat",
+                                                    score_threshold=0.0))
+        assert engine.pcs._soft_masks is False
+        assert len(result.instances) == 1
+        assert set(result.instances[0].mask) == {0, 255}
 
     def test_masks_are_quantised_in_bounded_chunks(self, fake_torch, image_data,
                                                    engine_upsamples):
@@ -831,16 +926,26 @@ class TestMasksParity:
 
 
 # --------------------------------------------------------------------------- #
-# API.md says what "round" means
+# what API.md says about the engines
 # --------------------------------------------------------------------------- #
+def _api_section(number):
+    import sam3gimpd
+
+    text = (pathlib.Path(sam3gimpd.__file__).resolve().parent.parent
+            / "API.md").read_text(encoding="utf-8")
+    start = text.index("\n## %d. " % number)
+    return text[start:text.index("\n## %d. " % (number + 1), start)]
+
+
+class TestStubContract:
+    def test_section_14_gives_the_stub_s_capabilities(self):
+        listed = json.dumps(StubEngine(latency_scale=0.0).describe().capabilities)
+        assert "`capabilities: %s`" % listed in _api_section(14)
+
+
 class TestRoundingContract:
     def _section_9(self):
-        import sam3gimpd
-
-        text = (pathlib.Path(sam3gimpd.__file__).resolve().parent.parent
-                / "API.md").read_text(encoding="utf-8")
-        start = text.index("## 9. Mapping a mask back onto the original image")
-        return text[start:text.index("## 10.", start)]
+        return _api_section(9)
 
     def test_section_9_defines_round_as_floor_v_plus_half(self):
         assert "floor(v + 0.5)" in self._section_9()
@@ -892,10 +997,39 @@ class TestWeightLoadingHardening:
                              bin_weights=True)
         monkeypatch.setenv(modelmgr.ENV_WEIGHTS_DIR, str(legacy))
         assert modelmgr.weights_available() is False
-        probe = modelmgr.TorchProbe(available=True, transformers_available=True)
+        probe = modelmgr.TorchProbe(available=True, transformers_available=True,
+                                    torchvision_available=True)
         ok, reason = modelmgr.ModelManager(configure_hf=False)._availability(probe)
         assert ok is False
         assert ".bin" in reason and "safetensors" in reason and str(legacy) in reason
+
+    @pytest.mark.parametrize("source,reason", [
+        (None, "ModuleNotFoundError"),
+        ("raise RuntimeError('operator torchvision::nms does not exist')", "torchvision::nms"),
+    ], ids=["missing", "built-for-another-torch"])
+    def test_an_unusable_torchvision_is_reported_before_a_load(
+            self, clean_env, monkeypatch, fake_transformers, source, reason):
+        """Both SAM 3 processors need it, and only fail once the model is read."""
+        monkeypatch.setenv(modelmgr.ENV_WEIGHTS_DIR, str(_checkpoint(clean_env.tmp / "ckpt")))
+        fake = fake_transformers()
+        fake.module.__spec__ = importlib.machinery.ModuleSpec("transformers", None)
+        if source is None:
+            monkeypatch.setitem(sys.modules, "torchvision", None)
+        else:
+            (clean_env.tmp / "site").mkdir()
+            (clean_env.tmp / "site" / "torchvision.py").write_text(source)
+            monkeypatch.delitem(sys.modules, "torchvision", raising=False)
+            monkeypatch.syspath_prepend(str(clean_env.tmp / "site"))
+        probe = modelmgr.probe_torch(refresh=True)
+        assert probe.available and probe.transformers_available
+        assert probe.to_dict()["torchvision_available"] is False
+        mgr = modelmgr.ModelManager(device="cpu", configure_hf=False)
+        with pytest.raises(ApiError) as info:
+            mgr.load("pcs")
+        assert info.value.code == ErrorCode.ENGINE_UNAVAILABLE
+        assert "torchvision" in info.value.message and reason in info.value.message
+        assert fake.calls == []
+        assert mgr.describe()["unavailable_reason"] == info.value.message
 
     def test_hf_endpoint_is_reported_and_logged(self, clean_env, monkeypatch, caplog):
         mgr = modelmgr.ModelManager(configure_hf=False)
@@ -924,7 +1058,10 @@ class TestSelectedCudaDevice:
             device_count=lambda: 2,
             get_device_name=lambda index=0: names[index],
             get_device_capability=lambda index=0: caps[index],
-            is_bf16_supported=lambda: True)
+            is_bf16_supported=lambda: True,
+            mem_get_info=lambda index=None: [(1, 11), (2, 16)][index or 0],
+            memory_reserved=lambda index=None: [100, 200][index or 0],
+            memory_allocated=lambda index=None: [10, 20][index or 0])
         torch = types.ModuleType("torch")
         torch.__version__ = "0.0-fake"
         torch.version = types.SimpleNamespace(hip=None)
@@ -946,6 +1083,14 @@ class TestSelectedCudaDevice:
         info = mgr.describe()
         assert info["cuda_capability"] == [8, 6]
         assert info["cuda_device_name"] == "NVIDIA RTX A4000"
+
+    @pytest.mark.parametrize("device,expected", [
+        ("cuda:1", (2, 16, 200, 20)), ("cuda:0", (1, 11, 100, 10)), ("cuda", (1, 11, 100, 10)),
+    ])
+    def test_memory_is_the_selected_device_s(self, two_gpus, device, expected):
+        memory = modelmgr.ModelManager(device=device, configure_hf=False).memory()
+        assert tuple(memory[key] for key in ("vram_free", "vram_total", "vram_reserved",
+                                             "vram_allocated")) == expected
 
 
 # --------------------------------------------------------------------------- #

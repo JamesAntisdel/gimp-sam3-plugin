@@ -7,12 +7,16 @@ environment is configured, and whether the daemon can actually be reached.
 
 It never raises -- each check reports its own failure and moves on, because the
 whole point is to run on a broken install.
+
+The console runs a paste line by line, and a blank line ends a block: keep one
+after every indented block, and none inside.
 """
 
 import os
 import sys
 import traceback
 
+PLUGIN_DIR = ""  # only if it is not found: the folder that holds sam3_gimp.py
 OUT = []
 
 
@@ -28,15 +32,27 @@ def rule(title):
     print(OUT[-1])
 
 
+def plugin_dirs():
+    """Folders that can hold the plug-in: GIMP's own, then those in its preferences."""
+    dirs = [PLUGIN_DIR] + sys.path
+    try:
+        from gi.repository import Gimp
+        dirs.append(os.path.join(Gimp.directory(), "plug-ins", "sam3_gimp"))
+        for root in (Gimp.gimprc_query("plug-in-path") or "").split(os.pathsep):
+            root = root.replace("${gimp_dir}", Gimp.directory())
+            dirs.append(os.path.join(root, "sam3_gimp"))
+    except Exception as exc:
+        say("GIMP's folders", "FAILED: %s: %s" % (type(exc).__name__, exc))
+    return [d for d in dirs if d]
+
+
 rule("plug-in")
-here = None
-for p in sys.path:
-    cand = os.path.join(p, "sam3_gimp.py")
-    if os.path.isfile(cand):
-        here = p
-        break
-say("plug-in dir", here or "NOT ON sys.path (this is the problem)")
+looked = plugin_dirs()
+here = next((d for d in looked if os.path.isfile(os.path.join(d, "sam3_gimp.py"))), None)
+say("plug-in dir", here or "NOT FOUND - set PLUGIN_DIR at the top of this script")
 say("python", sys.version.split()[0])
+if not here:
+    print("looked in:\n  " + "\n  ".join(looked))
 
 if here and here not in sys.path:
     sys.path.insert(0, here)

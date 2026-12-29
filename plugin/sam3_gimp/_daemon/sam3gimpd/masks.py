@@ -964,15 +964,11 @@ def expand_to_canvas(decoded: Sequence[DecodedInstance], canvas: Any,
 def model_canvas_size(image: Any, side: int = DEFAULT_MODEL_CANVAS_SIDE) -> Size:
     """The space returned masks live in: the uploaded image itself.
 
-    SAM 3 resizes preserving aspect ratio and pads, so a square ``side x side``
-    canvas would map a 1008x672 upload back as though it had been stretched
-    1.5x vertically, and every selection on a non-square image would land off
-    its object.  Rather than model the letterbox, the engines avoid it: they
-    ask ``post_process_instance_segmentation`` for ``target_sizes`` equal to
-    the uploaded image -- exactly what the reference example passes as
-    ``original_sizes`` -- so it undoes the resize and padding itself and
-    returns masks in image space.  The canvas is then the image, and
-    ``canvas_from_image`` is the identity.
+    SAM 3 squashes the image onto a square, whatever its aspect ratio and with
+    no padding, so the model's square mask covers exactly the image.  The
+    engines resize each mask from that square straight to the image's own width
+    and height.  The canvas is then the image, and ``canvas_from_image`` is the
+    identity.
 
     ``side`` is retained for callers that report a nominal working resolution.
     """

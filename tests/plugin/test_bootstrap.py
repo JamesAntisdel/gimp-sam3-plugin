@@ -255,21 +255,25 @@ class ConversionRunner:
     """Answers ``probe_interpreter``'s probe, and records the program each
     conversion was fed on stdin."""
 
-    def __init__(self, *, torch="2.9.0", transformers="5.16.1", probe_ok=True,
-                 convert=(0, ["done"])):
+    def __init__(self, *, torch="2.9.0", torchvision="0.24.0", transformers="5.16.1",
+                 probe_ok=True, convert=(0, ["done"])):
         self.torch, self.transformers, self.probe_ok = torch, transformers, probe_ok
+        self.torchvision = torchvision
         self.convert = convert
         self.converted = []
+        self.env = {}
 
-    def run(self, argv, *, input_text=None, **_kw):
+    def run(self, argv, *, input_text=None, env=None, **_kw):
         argv = [str(a) for a in argv]
         if argv[1] == "-c":
             if not self.probe_ok:
                 return bs.CommandResult(argv, 1, ["Traceback: it is not python"])
             report = {"python_version": "3.12.10", "executable": argv[0], "torch": self.torch,
-                      "cuda": True, "transformers": self.transformers, "sam3gimpd": "0.1.1"}
+                      "cuda": True, "torchvision": self.torchvision,
+                      "transformers": self.transformers, "sam3gimpd": "0.1.1"}
             return bs.CommandResult(argv, 0, ["SAM3PROBE" + json.dumps(report)])
         assert argv[1] == "-", argv
+        self.env = dict(env or {})
         self.converted.append(input_text)
         rc, lines = self.convert
         return bs.CommandResult(argv, rc, list(lines))
@@ -526,6 +530,23 @@ class TestDriverWarning:
         ok, detail = bs.detect_nvidia(runner=Runner(), which=lambda _n: "nvidia-smi", env={})
         assert ok and detail["driver_version"] == "456.71"
 
+    def test_detect_nvidia_records_the_newest_compute_capability(self):
+        """Asked for on its own: an old driver refuses a query with a field it
+        does not know, and must still tell its version."""
+        class Runner:
+            def run(self, argv, timeout=None):
+                if "-L" in argv:
+                    lines = ["GPU 0: NVIDIA GeForce GTX 1080", "GPU 1: NVIDIA GeForce RTX 5090"]
+                elif argv[1] == "--query-gpu=compute_cap":
+                    lines = ["6.1", "12.0"]
+                else:
+                    assert argv[1] == "--query-gpu=driver_version"
+                    lines = ["580.88", "580.88"]
+                return bs.CommandResult(argv, 0, lines, 0.1)
+        ok, detail = bs.detect_nvidia(runner=Runner(), which=lambda _n: "nvidia-smi", env={})
+        assert ok and detail["compute_capability"] == (12, 0)
+        assert detail["driver_version"] == "580.88"
+
     @pytest.mark.parametrize("platform,driver,warns", [
         ("windows", "456.71", True), ("windows", "580.88", False), ("windows", "591.44", False),
         ("linux", "470.199", True), ("linux", "580.65.06", False), ("linux", "590.48.01", False),
@@ -546,6 +567,66 @@ class TestDriverWarning:
         plan = bs.build_install_plan(accelerator=accel, platform_name="Windows", machine="AMD64")
         assert plan.warnings and "456.71" in plan.warnings[0]
         assert plan.describe()["warnings"] == plan.warnings
+
+
+class TestCudaBuildFitsTheGpu:
+    """The CUDA 13.0 build has no code for GPUs before Turing: torch installs,
+    sees the GPU, and fails on the first kernel."""
+
+    CU126 = "https://download.pytorch.org/whl/cu126"
+
+    @staticmethod
+    def _accel(capability, driver="581.57", platform="windows", machine="AMD64"):
+        detail = {"driver_version": driver, "platform": platform, "machine": machine}
+        if capability:
+            detail["compute_capability"] = capability
+        return bs.Accelerator("cuda", "t", detail)
+
+    def _plan(self, *args, **kw):
+        return bs.build_install_plan(accelerator=self._accel(*args, **kw),
+                                     platform_name="Windows", machine="AMD64")
+
+    @pytest.mark.parametrize("capability,channel", [
+        ((5, 2), "cu126"), ((6, 1), "cu126"), ((7, 0), "cu126"),
+        ((7, 5), "cu130"), ((12, 0), "cu130"), ((13, 0), "cu130"), (None, "cu130"),
+    ])
+    def test_the_index_follows_the_compute_capability(self, sam3_home, capability, channel):
+        plan = self._plan(capability)
+        assert plan.warnings == []
+        torch = plan.step("torch").argv
+        assert torch[torch.index("--index-url") + 1].endswith("/whl/" + channel)
+        assert plan.index_url.endswith("/whl/" + channel)
+        assert set(bs.TORCH_REQUIREMENTS) <= set(torch)
+
+    def test_arm64_keeps_the_one_build_with_code_for_it(self):
+        assert bs.torch_index_url("cuda", self._accel((7, 0), machine="aarch64")).endswith("cu130")
+
+    @pytest.mark.parametrize("platform,driver,warns", [
+        ("windows", "516.94", True), ("windows", "528.33", False),
+        ("linux", "515.105.01", True), ("linux", "525.60.13", False),
+    ])
+    def test_the_old_build_has_its_own_driver_floor(self, platform, driver, warns):
+        message = bs.cuda_driver_warning(self._accel((6, 1), driver, platform))
+        assert bool(message) == warns, message
+        if warns:
+            assert "CUDA 12.6" in message and driver in message
+
+    def test_a_gpu_no_build_supports_is_told_before_the_download(self, sam3_home):
+        plan = self._plan((3, 5), driver="474.44")
+        assert len(plan.warnings) == 1
+        assert "compute capability 3.5" in plan.warnings[0] and "CPU only" in plan.warnings[0]
+
+    @pytest.mark.parametrize("installed,capability,keep", [
+        ("cu130", (6, 1), False), ("cu126", (6, 1), True),
+        ("cu126", (12, 0), False), ("cu126", (8, 9), True),
+        ("cu130", (12, 0), True), ("cu130", None, True), ("cu126", None, True),
+    ])
+    def test_the_installed_build_is_replaced_only_if_the_gpu_cannot_run_it(
+            self, sam3_home, installed, capability, keep):
+        os.makedirs(bs.venv_bin_dir(), exist_ok=True)
+        Path(bs.venv_python()).write_text("")
+        bs._write_torch_marker("cuda", "https://download.pytorch.org/whl/" + installed)
+        assert self._plan(capability).step("torch").is_satisfied() is keep
 
 
 class TestDaemonIdentity:
@@ -601,6 +682,15 @@ class TestDaemonIdentity:
         assert argv[-1].endswith("[runtime]")
         assert not any("download.pytorch.org" in a for a in argv)
         assert "--extra-index-url" not in argv and "--index-strategy" not in argv
+
+    def test_update_command_fetches_uv_again_for_the_managed_venv(self, sam3_home, monkeypatch):
+        os.makedirs(bs.venv_bin_dir(), exist_ok=True)
+        Path(bs.venv_python()).write_text("")
+        monkeypatch.setattr(bs, "find_uv", lambda: None)
+        monkeypatch.setattr(bs, "ensure_uv", lambda **_kw: "/fetched/uv")
+        argv = bs.daemon_update_command()
+        assert argv is not None and argv[0] == "/fetched/uv"
+        assert argv[argv.index("--python") + 1] == bs.venv_python()
 
     def test_update_command_is_none_with_nothing_installed(self, sam3_home):
         assert bs.daemon_update_command() is None
@@ -898,16 +988,17 @@ class TestCommandConstruction:
         blocker.mkdir()
         # Shadow whatever this interpreter has, so the test means the same
         # thing on a machine that does have torch installed.
-        for name in ("torch", "transformers"):
+        for name in ("torch", "torchvision", "transformers"):
             (blocker / (name + ".py")).write_text("raise ImportError('no %s here')\n" % name)
         env["PYTHONPATH"] = os.pathsep.join([str(blocker), str(daemon_root)])
         proc = subprocess.run([sys.executable, "-c", bs.VERIFY_SNIPPET], env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               universal_newlines=True, timeout=60)
         assert proc.returncode == 1, proc.stdout
-        assert "torch" in proc.stdout and "transformers" in proc.stdout
         report = bs._parse_verify(proc.stdout)
-        assert report["torch"] is None and report["transformers"] is None
+        for name in ("torch", "torchvision", "transformers"):
+            assert report[name] is None
+            assert "%s (no %s here)" % (name, name) in proc.stdout
 
     def test_hf_login_snippet_compiles_and_reads_the_env(self):
         compile(bs.HF_LOGIN_SNIPPET, "<login>", "exec")
@@ -1096,6 +1187,19 @@ class TestResumability:
         assert outcome.ok and "torch" in outcome.completed
         assert "torch==2.13.0" in runner.argvs[0]
         assert bs.installed_torch_extra() == "cpu"
+
+    def test_a_torch_step_that_fails_leaves_no_record_of_the_old_torch(self, sam3_home):
+        """uv removes the installed torch before it unpacks the new one: with
+        a full disk neither is left, and going back must install it again."""
+        self._touch(bs.uv_binary(), bs.venv_python(), bs.sam3d_executable())
+        bs._write_torch_marker("cpu", bs.torch_index_url("cpu"))
+        cuda = bs.build_install_plan(accelerator=bs.Accelerator("cuda", "t"),
+                                     platform_name="Linux", machine="x86_64")
+        full = FakeRunner(default=(2, ["error: No space left on device"]))
+        outcome = bs.Installer(cuda, runner=full, downloader=FakeDownloader({})).run()
+        assert outcome.failed_step == "torch"
+        assert bs.installed_torch_extra() is None
+        assert not self._plan().step("torch").is_satisfied()
 
     def test_a_pin_bump_reinstalls_torch(self, sam3_home, monkeypatch):
         self._touch(bs.venv_python())
@@ -1682,6 +1786,14 @@ class TestEnvironmentReport:
         assert report.missing == ["uv", "venv", "sam3gimpd", "weights"]
         assert report.summary() == "Not installed yet."
         json.dumps(report.to_json())
+
+    def test_a_missing_uv_is_not_listed_once_the_venv_is_finished(self, sam3_home, monkeypatch):
+        monkeypatch.delenv("HF_HOME", raising=False)
+        os.makedirs(bs.venv_bin_dir(), exist_ok=True)
+        for p in (bs.venv_python(), bs.sam3d_executable()):
+            Path(p).write_text("")
+        report = bs.inspect_environment(accelerator=bs.Accelerator("cpu", "t"))
+        assert report.env_ready and report.missing == ["weights"]
 
     def test_half_built(self, sam3_home):
         os.makedirs(bs.venv_bin_dir(), exist_ok=True)
@@ -2336,6 +2448,27 @@ class TestProbeInterpreter:
         assert any("no CUDA device" in p for p in problems)
         assert not any("No torch" in p for p in problems)
 
+    def test_a_missing_torchvision_is_a_problem_of_its_own(self):
+        """transformers' image processor needs it, and only the first prompt
+        would say so."""
+        probe = {"ok": True, "python_version": "3.11.9", "torch": "2.9.0", "cuda": True,
+                 "torchvision": None, "transformers": "5.16.1", "sam3gimpd": "0.1.0"}
+        problems = bs.interpreter_problems(probe)
+        assert len(problems) == 1
+        assert "torchvision" in problems[0] and "torch 2.9.0" in problems[0]
+        assert "no usable torchvision" in bs.describe_interpreter(probe)
+        assert not bs.interpreter_can_load(probe) and not bs.interpreter_can_serve(probe)
+
+    def test_the_probe_reports_a_torchvision_that_does_not_import(self, tmp_path, monkeypatch):
+        """One built for another torch raises RuntimeError, not ImportError."""
+        (tmp_path / "torchvision.py").write_text(
+            "raise RuntimeError('operator torchvision::nms does not exist')\n")
+        monkeypatch.setattr(bs, "_PROBE_SCRIPT", "import sys; sys.path.insert(0, %r)\n%s"
+                            % (str(tmp_path), bs._PROBE_SCRIPT))
+        probe = bs.probe_interpreter(sys.executable)
+        assert probe["ok"] and probe["torchvision"] is None
+        assert "torchvision::nms" in probe["torchvision_error"]
+
     def test_an_old_python_is_flagged(self):
         problems = bs.interpreter_problems({
             "ok": True, "python_version": "3.8.10", "torch": "2.9.0",
@@ -2357,20 +2490,20 @@ class TestProbeInterpreter:
     def test_the_floor_itself_is_accepted(self):
         assert bs.interpreter_problems({
             "ok": True, "python_version": "%d.%d.0" % bs.MIN_INTERPRETER,
-            "torch": "2.9.0", "cuda": True, "transformers": "5.16.1",
+            "torch": "2.9.0", "torchvision": "0.24.0", "cuda": True, "transformers": "5.16.1",
             "sam3gimpd": "0.1.0"}) == []
 
     def test_a_python_newer_than_anything_we_pin_is_not_flagged(self):
         """No upper bound: the environment a user already has is usually the
         newest one they installed, and the daemon is pure standard library."""
         assert bs.interpreter_problems({
-            "ok": True, "python_version": "3.14.5", "torch": "2.9.0",
+            "ok": True, "python_version": "3.14.5", "torch": "2.9.0", "torchvision": "0.24.0",
             "cuda": True, "transformers": "5.16.1", "sam3gimpd": "0.1.0"}) == []
 
     def test_a_fully_ready_environment_has_no_problems(self):
         assert bs.interpreter_problems({
             "ok": True, "python_version": "3.11.9", "torch": "2.9.0",
-            "cuda": True, "device_name": "RTX 4090",
+            "torchvision": "0.24.0", "cuda": True, "device_name": "RTX 4090",
             "transformers": "5.0.0", "sam3gimpd": "0.1.0"}) == []
 
     def test_install_command_pulls_runtime_but_not_torch(self, monkeypatch):
@@ -2486,6 +2619,32 @@ class TestDaemonSourceRepair:
         assert (dest / "sam3gimpd" / "__init__.py").is_file()
         assert not list(dest.rglob("__pycache__"))
 
+    def test_install_from_a_folder_inside_the_destination(self, tmp_path, monkeypatch):
+        """What a zip extracted one level too deep leaves."""
+        dest = tmp_path / "_daemon"
+        nested = dest / "_daemon"
+        shutil.copytree(bs.daemon_source(), nested,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        monkeypatch.setattr(bs, "bundled_daemon_dir", lambda: str(dest))
+        result = bs.install_daemon_source(str(nested))
+        assert result["ok"] and result["copied"], result
+        assert bs.validate_daemon_source(str(dest))["ok"]
+        assert [p.name for p in tmp_path.iterdir()] == ["_daemon"], "a staging folder is left"
+
+    def test_a_copy_that_fails_keeps_the_old_folder(self, tmp_path, monkeypatch):
+        source, dest = tmp_path / "source", tmp_path / "_daemon"
+        shutil.copytree(bs.daemon_source(), source, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(source, dest)
+        monkeypatch.setattr(bs, "bundled_daemon_dir", lambda: str(dest))
+
+        def full(*_args, **_kw):
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(bs.shutil, "copytree", full)
+        bs.install_daemon_source(str(source))
+        assert bs.validate_daemon_source(str(dest))["ok"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["_daemon", "source"]
+
     def test_install_refuses_a_folder_that_is_not_the_daemon(self, tmp_path, monkeypatch):
         monkeypatch.setattr(bs, "bundled_daemon_dir", lambda: str(tmp_path / "_daemon"))
         assert not bs.install_daemon_source(str(tmp_path))["ok"]
@@ -2543,6 +2702,11 @@ class TestExternalEnvironmentCountsAsReady:
 
     def test_managed_venv_alone_is_ready(self):
         r = self._report(uv_present=True, venv_present=True, sam3d_present=True)
+        assert r.managed_ready and r.env_ready
+
+    def test_a_finished_venv_is_ready_without_uv(self):
+        """The daemon starts without uv, which an antivirus may have removed."""
+        r = self._report(uv_present=False, venv_present=True, sam3d_present=True)
         assert r.managed_ready and r.env_ready
 
     def test_external_interpreter_alone_is_ready(self):
@@ -2693,6 +2857,31 @@ class TestOriginalCheckpointConversion:
                                        out_dir=str(tmp_path / "out"), opener=pinned_converter)
         assert len(runner.converted) == 1
 
+    def test_a_missing_torchvision_is_refused_before_anything_runs(self, sam3_home, tmp_path,
+                                                                   pinned_converter):
+        pt = tmp_path / "sam3.pt"
+        pt.write_bytes(b"")
+        runner = ConversionRunner(torchvision=None)
+        result = bs.convert_original_checkpoint(str(pt), python=fake_python(tmp_path),
+                                                runner=runner, opener=pinned_converter)
+        assert not result["ok"] and "torchvision" in result["message"]
+        assert runner.converted == []
+
+    @pytest.mark.parametrize("chosen", [None, "/their/cache"])
+    def test_what_the_converter_downloads_goes_to_the_plugins_cache(
+            self, sam3_home, tmp_path, pinned_converter, monkeypatch, chosen):
+        """Unless the user keeps a HuggingFace cache of their own."""
+        monkeypatch.delenv("HF_HOME", raising=False)
+        if chosen:
+            monkeypatch.setenv("HF_HOME", chosen)
+        pt = tmp_path / "sam3.pt"
+        pt.write_bytes(b"")
+        runner = ConversionRunner()
+        bs.convert_original_checkpoint(str(pt), python=fake_python(tmp_path), runner=runner,
+                                       out_dir=str(tmp_path / "out"), opener=pinned_converter)
+        assert len(runner.converted) == 1
+        assert runner.env.get("HF_HOME") == (None if chosen else bs.hf_home())
+
     def test_an_interpreter_that_cannot_be_inspected_is_refused(self, sam3_home, tmp_path,
                                                                  pinned_converter):
         pt = tmp_path / "sam3.pt"
@@ -2726,7 +2915,7 @@ class TestTransformersIsLoadBearing:
     #: Exactly what the affected machine reported.
     TORCH_NO_TRANSFORMERS = {
         "ok": True, "path": "/py", "python_version": "3.12.10",
-        "torch": "2.10.0+cu128", "cuda": True,
+        "torch": "2.10.0+cu128", "torchvision": "0.25.0+cu128", "cuda": True,
         "device_name": "NVIDIA GeForce RTX 2080 Ti", "capability": [7, 5],
         "transformers": None, "sam3gimpd": "0.1.0",
     }
@@ -2780,7 +2969,7 @@ class TestInstallButtonIsReachable:
     """
 
     BASE = {"ok": True, "path": "/py", "python_version": "3.12.10",
-            "torch": "2.10.0+cu128", "cuda": True,
+            "torch": "2.10.0+cu128", "torchvision": "0.25.0+cu128", "cuda": True,
             "device_name": "RTX 2080 Ti", "capability": [7, 5]}
 
     @staticmethod
@@ -3173,7 +3362,8 @@ class TestTransformersFloor:
 class TestInstallButtonState:
     """After an update there must be a way to reinstall the daemon."""
 
-    BASE = {"ok": True, "python_version": "3.12.10", "torch": "2.10.0+cu128", "cuda": True}
+    BASE = {"ok": True, "python_version": "3.12.10", "torch": "2.10.0+cu128",
+            "torchvision": "0.25.0+cu128", "cuda": True}
 
     def test_serving_environment_still_offers_reinstall(self):
         enabled, label = bs.install_button_state(dict(self.BASE, transformers="5.16.1", sam3gimpd="0.1.0"))
@@ -3186,6 +3376,18 @@ class TestInstallButtonState:
     def test_no_daemon_offers_install(self):
         enabled, label = bs.install_button_state(dict(self.BASE, transformers="5.16.1", sam3gimpd=None))
         assert enabled and label == "Install sam3gimpd here"
+
+    def test_a_missing_torchvision_does_not_promise_to_install_it(self):
+        _enabled, label = bs.install_button_state(
+            dict(self.BASE, torchvision=None, transformers="5.16.1", sam3gimpd="0.1.0"))
+        assert "missing packages" not in label
+
+    def test_a_python_the_daemon_cannot_install_into_is_disabled(self):
+        old = dict(self.BASE, python_version="3.9.18", transformers="4.57.0", sam3gimpd=None)
+        enabled, _ = bs.install_button_state(old)
+        assert not enabled
+        assert not bs.interpreter_can_load(old)
+        assert bs.interpreter_can_load(dict(old, python_version="3.10.0"))
 
     def test_no_torch_is_disabled(self):
         enabled, _ = bs.install_button_state(dict(self.BASE, torch=None))

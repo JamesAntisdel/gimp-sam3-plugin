@@ -597,3 +597,25 @@ def test_setup_and_the_daemon_find_the_same_weights(layout, monkeypatch, tmp_pat
     assert norm(daemon) == norm(expected)
     assert modelmgr.weights_available() is (expected is not None)
     assert bs.weights_present() is (expected is not None)
+
+
+# =========================================================================== #
+# what the daemon and Setup's own child processes inherit from GIMP
+# =========================================================================== #
+def test_no_child_gets_the_libraries_of_gimps_appimage(monkeypatch, tmp_path):
+    """They need the C library they are bundled with: with them, neither uv nor
+    a venv's Python starts on a system that is older."""
+    import bootstrap as bs  # noqa: PLC0415
+
+    app = "/tmp/.mount_gimp"
+    monkeypatch.setenv("SAM3_GIMP_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDIR", app)
+    monkeypatch.setenv("LD_PRELOAD", "%s/usr/lib/libbabl.so:%s/usr/lib/libgegl.so" % (app, app))
+    monkeypatch.setenv("LD_LIBRARY_PATH", "%s/usr/lib:/opt/cuda/lib:%s2/lib" % (app, app))
+    for env in (L.daemon_environ(), bs._child_environ()):
+        assert "LD_PRELOAD" not in env
+        assert env["LD_LIBRARY_PATH"] == "/opt/cuda/lib:%s2/lib" % app, "the user's own stay"
+
+    monkeypatch.delenv("APPDIR")
+    for env in (L.daemon_environ(), bs._child_environ()):
+        assert env["LD_LIBRARY_PATH"] == os.environ["LD_LIBRARY_PATH"], "not in an AppImage"

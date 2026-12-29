@@ -287,9 +287,9 @@ class Affine(namedtuple("Affine", "scale_x scale_y offset_x offset_y")):
     """The daemon's ``canvas_from_image`` transform (API §5).
 
     ``canvas = image * scale + offset``.  Built from whatever the daemon
-    reports; the reference processor squashes anisotropically onto 1008x1008,
-    but a letterboxing processor would set non-zero offsets and a client that
-    assumed otherwise would misplace every mask.
+    reports: the identity today, but a processor whose masks came back scaled
+    or letterboxed would say so here, and a client that assumed otherwise
+    would misplace every mask.
     """
 
     __slots__ = ()
@@ -459,10 +459,12 @@ def alpha_table(threshold, softness=DEFAULT_ALPHA_SOFTNESS):
     (``_daemon/API.md`` §8, ``DESIGN.md`` §4).
 
     ``softness`` widens a linear ramp around the threshold so overlay edges are
-    anti-aliased rather than jagged; ``softness=0`` gives a hard cut.
+    anti-aliased rather than jagged; ``softness=0`` gives a hard cut.  The ramp
+    is narrowed near the ends of the range, as in ``outputs.threshold_table``:
+    0 is always outside and 255 always inside.
     """
     threshold = max(1, min(255, int(threshold)))
-    softness = max(0, int(softness))
+    softness = max(0, min(int(softness), threshold, 255 - threshold))
     if softness == 0:
         return bytes(0 if v < threshold else 255 for v in range(256))
     lo = threshold - softness
@@ -1867,6 +1869,11 @@ if GTK_AVAILABLE:
             wx, wy = _ev_coords(event)
             if self._pan_anchor is not None:
                 ax, ay, base = self._pan_anchor
+                if self._view.zoom != base.zoom:
+                    # Zoomed during the drag: pan on from here, not back at
+                    # the zoom the drag began with.
+                    self._pan_anchor = (wx, wy, self._view)
+                    return True
                 self.set_view(view_pan(base, wx - ax, wy - ay))
                 return True
             if self._box_drag is not None:
@@ -1920,7 +1927,8 @@ if GTK_AVAILABLE:
                     min(max(float(iy), 0.0), float(self._image_h)))
 
         def _handle_click(self, button, wx, wy, state):
-            if not self.has_image:
+            # Back and Forward, on mice that have them, are not clicks.
+            if button not in (1, 3) or not self.has_image:
                 return
             shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
             ix, iy = widget_to_image(self._view, wx, wy)
@@ -1990,7 +1998,7 @@ if GTK_AVAILABLE:
             if key in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
                 self.zoom_by(1.0 / 1.25)
                 return True
-            if key in (Gdk.KEY_0, Gdk.KEY_KP_0, Gdk.KEY_f):
+            if key in (Gdk.KEY_0, Gdk.KEY_KP_0, Gdk.KEY_f, Gdk.KEY_F):
                 self.zoom_fit()
                 return True
             if key in (Gdk.KEY_1, Gdk.KEY_KP_1):
@@ -2007,7 +2015,7 @@ if GTK_AVAILABLE:
             if key == Gdk.KEY_Escape:
                 self.clear_points()
                 return True
-            if key == Gdk.KEY_a:
+            if key in (Gdk.KEY_a, Gdk.KEY_A):
                 self.set_show_ants(not self._show_ants)
                 return True
             return False

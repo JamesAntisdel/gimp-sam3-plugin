@@ -91,6 +91,10 @@ EMBEDDING_KWARGS = ("image_embeddings", "image_embeds", "vision_outputs",
 #: Methods that might produce an image embedding without a prompt.
 _EMBED_METHODS = ("get_image_embeddings", "get_image_features", "get_vision_features")
 
+#: Inputs in pixels, which stay float32 in a half-precision model.  The tracker
+#: normalises them itself and casts only the result.
+_COORDINATES = ("input_points", "input_boxes")
+
 
 # --------------------------------------------------------------------------- #
 # prompt nesting -- pure, torch-free, and unit-tested as such
@@ -346,7 +350,8 @@ class PvsEngine(BaseEngine):
         def _pixel_inputs(processor: Any) -> Dict[str, Any]:
             kw = _prompt_kwargs()
             kw["images"] = arr
-            return move_inputs(processor(**kw), self.mgr.device, self._torch_dtype())
+            return move_inputs(processor(**kw), self.mgr.device, self._torch_dtype(),
+                               float32=_COORDINATES)
 
         def _cached_inputs(processor: Any, part: Dict[str, Any]) -> Dict[str, Any]:
             # The reference refine call: prompts plus the *recorded*
@@ -358,7 +363,8 @@ class PvsEngine(BaseEngine):
             sizes = part.get("original_sizes")
             if sizes is not None:
                 kw["original_sizes"] = sizes.cpu() if hasattr(sizes, "cpu") else sizes
-            moved = move_inputs(processor(**kw), self.mgr.device, self._torch_dtype())
+            moved = move_inputs(processor(**kw), self.mgr.device, self._torch_dtype(),
+                                float32=_COORDINATES)
             if sizes is not None:
                 moved.setdefault("original_sizes", sizes)
             return moved

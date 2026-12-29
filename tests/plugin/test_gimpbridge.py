@@ -566,6 +566,17 @@ class TestBuildMaskChannel:
         )
         assert self._channel_pixel(channel, 3, 3) == 90
 
+    def test_soft_values_survive_in_a_linear_image(self, fake_gimp):
+        """Its channels store linear gray, where Y' bytes would be converted."""
+        image = fake_gimp.Image.new_with_precision(
+            24, 16, fake_gimp.ImageBaseType.RGB, fake_gimp.Precision.U16_NON_LINEAR
+        )
+        channel = gimpbridge.build_mask_channel(
+            image, bytes([90] * 4), 2, 2, gimpbridge.MaskPlacement(2, 2, 4, 4)
+        )
+        assert channel.get_format() == "Y u8"
+        assert self._channel_pixel(channel, 3, 3) == 90
+
     def test_threshold_is_applied_after_scaling(self, fake_gimp, fake_image):
         mask = bytes([100, 200, 100, 200])  # 2x2
         channel = gimpbridge.build_mask_channel(
@@ -616,10 +627,10 @@ class TestWriteSoftMask:
         patch.add_mask(mask)
         assert gimpbridge.drawable_offsets(mask) == (4, 3)
 
-        assert gimpbridge.write_soft_mask(mask, b"\xff" * 4, 2, 2, 5, 4)
+        assert gimpbridge.write_soft_mask(mask, b"\x80\xff\xff\xff", 2, 2, 5, 4)
 
         # image (5,4) is layer-local (1,1)
-        assert mask.pixel(1, 1)[0] == 255
+        assert mask.pixel(1, 1)[0] == 128
         assert mask.pixel(2, 2)[0] == 255
         assert mask.pixel(0, 0)[0] == 0
 

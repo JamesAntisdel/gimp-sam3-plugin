@@ -666,6 +666,51 @@ def test_pinned_jobs_survive_pruning():
     assert mgr.get(pinned.job_id) is None
 
 
+def _finish(mgr, index, size, fetched=False):
+    """A finished job holding a frame of ``size`` bytes; higher index, newer."""
+    job, _ = mgr.submit(Engine.PCS, "img-%d" % index, _noop)
+    mgr._queue.remove(job)
+    job.state = JobState.DONE
+    job.finished_mono = time.monotonic() - 100 + index
+    job.result = JobResult(frame=bytes(size), header=None)
+    if fetched:
+        mgr.mark_fetched(job.job_id)
+    return job.job_id
+
+
+def _kept(mgr, ids):
+    return [mgr.get(job_id) is not None for job_id in ids]
+
+
+def test_retained_frames_stay_within_the_byte_limit():
+    """The count alone bounds nothing: 64 frames of a broad prompt are gigabytes."""
+    mgr = JobManager(retain_max_bytes=1000)
+    ids = [_finish(mgr, i, 400, fetched=True) for i in range(5)]
+    mgr._prune_locked()
+    assert _kept(mgr, ids) == [False, False, False, True, True]
+
+
+def test_a_frame_nobody_received_outlasts_newer_ones_that_were():
+    mgr = JobManager(retain_max_bytes=1000)
+    ids = [_finish(mgr, i, 400, fetched=i in (1, 2)) for i in range(4)]
+    mgr._prune_locked()
+    assert _kept(mgr, ids) == [True, False, False, True]
+
+
+def test_the_newest_result_is_kept_however_large():
+    mgr = JobManager(retain_max_bytes=1000)
+    ids = [_finish(mgr, 0, 10), _finish(mgr, 1, 5000)]
+    mgr._prune_locked()
+    assert _kept(mgr, ids) == [False, True]
+
+
+def test_jobs_without_a_frame_do_not_go_for_the_byte_limit():
+    mgr = JobManager(retain_max_bytes=1000)
+    ids = [_finish(mgr, i, size) for i, size in enumerate((0, 900, 900))]
+    mgr._prune_locked()
+    assert _kept(mgr, ids) == [True, False, True]
+
+
 # --------------------------------------------------------------------------- #
 # EngineResult.coerce -- the adapter for loosely typed engines
 # --------------------------------------------------------------------------- #

@@ -8,6 +8,7 @@ does), and says so.
 
 from __future__ import annotations
 
+import code
 import hashlib
 import http.server
 import importlib.util
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import types
 import urllib.error
 import zipfile
 from io import BytesIO
@@ -186,6 +188,28 @@ class TestChildWorkingDirectory:
         report = _child_report(
             "import os, json; print(json.dumps({'v': os.environ.get('PYTHONSAFEPATH')}))")
         assert report["v"] == "1"
+
+    @pytest.mark.parametrize("name", ["PYTHONHOME", "PYTHONPATH"])
+    def test_children_do_not_inherit_gimps_python(self, sam3_home, monkeypatch, name):
+        """GIMP on macOS points PYTHONHOME at its own Python, where a child
+        running another one finds no standard library.  The daemon gets
+        neither, so Setup must not find packages through them."""
+        monkeypatch.setenv(name, str(sam3_home / "gimps-python"))
+        report = _child_report(
+            "import os, json; print(json.dumps({'v': os.environ.get(%r)}))" % name)
+        assert report["v"] is None
+
+    def test_uv_keeps_its_cache_and_python_in_the_base_dir(self, sam3_home, monkeypatch):
+        """So deleting that directory uninstalls everything."""
+        monkeypatch.setenv("UV_PYTHON_INSTALL_DIR", "/elsewhere")
+        names = ("UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR")
+        report = _child_report(
+            "import os, json; print(json.dumps({k: os.environ.get(k) for k in %r}))" % (names,))
+        assert report == {"UV_CACHE_DIR": os.path.join(bs.base_dir(), "cache", "uv"),
+                          "UV_PYTHON_INSTALL_DIR": os.path.join(bs.base_dir(), "python")}
+        script = INSTALL_PS1.read_text(encoding="utf-8")
+        assert "$env:UV_CACHE_DIR = Join-Path $BaseDir 'cache\\uv'" in script
+        assert "$env:UV_PYTHON_INSTALL_DIR = Join-Path $BaseDir 'python'" in script
 
     def test_an_explicit_cwd_is_still_honoured(self, sam3_home, tmp_path):
         report = _child_report("import os, json; print(json.dumps({'cwd': os.getcwd()}))",
@@ -408,7 +432,10 @@ class TestTorchPin:
         assert bs.TORCH_INDEX_URLS["cpu"] == "https://download.pytorch.org/whl/cpu"
         assert bs.TORCH_INDEX_URLS["mps"] is None
         script = INSTALL_PS1.read_text(encoding="utf-8")
-        assert "[string] $CudaIndex = '%s'" % bs.TORCH_INDEX_URLS["cuda"] in script
+        assert re.search(r"\$CudaIndexUrl\s+= '%s'" % bs.TORCH_INDEX_URLS["cuda"], script)
+        assert re.search(r"\$CudaOldGpuUrl\s+= '%s'" % bs.CUDA_OLD_GPU_INDEX_URL, script)
+        oldest, _newest = bs.CUDA_CAPABILITIES[bs.TORCH_INDEX_URLS["cuda"]]
+        assert "$CudaMinCapability = [version] '%d.%d'" % oldest in script
 
     @pytest.mark.parametrize("platform,driver,warns", [
         ("windows", "576.02", True), ("linux", "575.57.08", True),
@@ -669,7 +696,8 @@ class TestConverterEnvironment:
             def run(self, argv, **kw):
                 if list(argv)[1:2] == ["-c"]:
                     report = {"python_version": "3.11.9", "torch": "2.13.0",
-                              "transformers": "5.16.1", "sam3gimpd": "0.1.1"}
+                              "torchvision": "0.28.0", "transformers": "5.16.1",
+                              "sam3gimpd": "0.1.1"}
                     return bs.CommandResult(list(argv), 0, ["SAM3PROBE" + json.dumps(report)])
                 return super().run(argv, **kw)
 
@@ -820,6 +848,74 @@ class TestErrorPaths:
         for (kind, mach) in bs._UV_TRIPLES:
             if bs.platform_blocker(kind, mach) is None:
                 assert bs.uv_asset_name(kind, mach) in bs.UV_SHA256
+
+
+# =========================================================================== #
+# diagnose.py is pasted into GIMP's Python console
+# =========================================================================== #
+class TestDiagnosePaste:
+    """The console runs a paste line by line: a blank line inside a block ends
+    it, and without one after it the next statement is a syntax error."""
+
+    MODULES = ("sam3_gimp", "client", "bootstrap", "gimpbridge", "outputs", "contours")
+
+    @staticmethod
+    def _paste(monkeypatch, capfd, directory, plug_in_path):
+        gimp = types.SimpleNamespace(directory=lambda: str(directory),
+                                     gimprc_query=lambda _name: plug_in_path)
+        monkeypatch.setitem(sys.modules, "gi", types.ModuleType("gi"))
+        repository = types.ModuleType("gi.repository")
+        repository.Gimp = gimp
+        monkeypatch.setitem(sys.modules, "gi.repository", repository)
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        for name in TestDiagnosePaste.MODULES + ("launcher", "ui", "ui.canvas",
+                                                 "ui.main_dialog", "ui.setup_dialog"):
+            monkeypatch.setitem(sys.modules, name, None)  # restored afterwards...
+            monkeypatch.delitem(sys.modules, name)        # ...and imported afresh here
+        console = code.InteractiveConsole({"__name__": "__main__"})
+        for line in (TOOLS / "diagnose.py").read_text(encoding="utf-8").splitlines():
+            console.push(line)
+        assert console.push("") is False, "the last statement is not finished"
+        out, err = capfd.readouterr()
+        assert err == ""
+        return out
+
+    def _plug_in(self, folder):
+        (folder / "ui").mkdir(parents=True)
+        for name in self.MODULES + ("ui/__init__", "ui/canvas", "ui/main_dialog",
+                                    "ui/setup_dialog"):
+            (folder / (name + ".py")).write_text("")
+        (folder / "launcher.py").write_text(
+            "def _path():\n    return %r\n"
+            "base_dir = server_log = crash_log = runtime_file = settings_file = _path\n"
+            "configured_python = venv_python = _path\n"
+            "def build_command(stub):\n    return ['the-daemon']\n"
+            "def read_runtime_info():\n    return {}\n"
+            "def find_or_spawn(timeout):\n    raise RuntimeError('no daemon here')\n"
+            % str(folder))
+        return folder
+
+    @pytest.mark.parametrize("where", ["profile", "preferences"])
+    def test_it_runs_and_finds_the_plug_in(self, tmp_path, monkeypatch, capfd, where):
+        profile = tmp_path / "profile"
+        root = profile / "plug-ins" if where == "profile" else tmp_path / "more"
+        folder = self._plug_in(root / "sam3_gimp")
+        monkeypatch.setattr(sys, "path", [p for p in sys.path
+                                          if not os.path.isfile(os.path.join(p, "sam3_gimp.py"))])
+        out = self._paste(monkeypatch, capfd, profile,
+                          os.pathsep.join(["${gimp_dir}/plug-ins", str(tmp_path / "more")]))
+        assert re.search(r"plug-in dir +%s\n" % re.escape(str(folder)), out)
+        assert not re.search(r"^(ui\.)?\w+ +FAILED: ", out.replace("find_or_spawn", "-"), re.M), out
+        assert "the-daemon" in out and "no daemon here" in out
+        assert out.rstrip().endswith("Copy everything above into the issue / chat.")
+
+    def test_a_plug_in_it_cannot_find_is_not_called_the_problem(self, tmp_path, monkeypatch,
+                                                               capfd):
+        monkeypatch.setattr(sys, "path", [p for p in sys.path
+                                          if not os.path.isfile(os.path.join(p, "sam3_gimp.py"))])
+        out = self._paste(monkeypatch, capfd, tmp_path / "profile", None)
+        assert "NOT FOUND - set PLUGIN_DIR" in out and "this is the problem" not in out
+        assert str(tmp_path / "profile" / "plug-ins" / "sam3_gimp") in out
 
 
 # =========================================================================== #

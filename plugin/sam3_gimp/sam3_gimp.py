@@ -324,12 +324,33 @@ def _gimp_pid():
 
 
 def _ui_init(name):
-    """``GimpUi.init`` guarded, so a headless GIMP cannot crash us."""
+    """``GimpUi.init``, or False where there is no display to open a window on.
+
+    ``gimp_ui_init`` calls ``gtk_init``, which ends the process with ``exit()``
+    when it cannot open a display; GIMP reports that as "Plug-in crashed", and
+    no except clause sees it.  ``gtk_init_check`` answers without exiting.  A
+    GIMP started with ``--display`` names one the environment does not know
+    about, and ``gimp_ui_init`` uses it.
+    """
     try:
+        found = Gtk.init_check([])
+        found = found[0] if isinstance(found, tuple) else found
+        if not found and not Gimp.Display.name():
+            return False
         GimpUi.init(name)
         return True
     except Exception:
         return False
+
+
+def _no_display(procedure, what):
+    """The PDB answer to a window asked for where :func:`_ui_init` said no."""
+    return _failure(
+        procedure,
+        "%s needs a display, and this GIMP has none. To segment without one, "
+        "call %s or %s with run-mode NONINTERACTIVE."
+        % (what, PROC_SEGMENT_TEXT, PROC_SEGMENT_POINTS),
+    )
 
 
 #: ``plugin.log`` is cut back to its last LOG_KEEP_BYTES once it passes
@@ -1239,6 +1260,14 @@ def _segment(image, drawables, config, engine, interactive=True):
     _progress(0.92, "Applying")
     mask_result = _mask_result(outputs, result, upload, prompt_text)
 
+    if engine == "points" and output_mode in ("selection", "layer-masks"):
+        # Several candidates for a point are alternative readings of the same
+        # object: the whole, a part, a sub-part.  These modes merge what they
+        # get, and merged readings are as large as the largest, however poorly
+        # that one scored.  Only the best is meant.
+        mask_result.instances = sorted(
+            mask_result.instances, key=lambda i: float(i.score), reverse=True)[:1]
+
     # The score slider filters locally: the daemon was asked for everything
     # above 0.1 precisely so this costs no round trip (API.md sec. 6.3).
     selected = [
@@ -1280,6 +1309,16 @@ def _segment(image, drawables, config, engine, interactive=True):
         raise Sam3Error("Nothing matched the prompt at this score threshold.",
                         hint=hint)
 
+    post = outputs.PostOps(threshold=mask_threshold)
+    kept, _dropped = outputs.filter_instances(mask_result, post, selected)
+    if not kept:
+        # Checked before the image is touched: replacing the selection with
+        # nothing would only throw the user's own selection away.
+        raise Sam3Error(
+            "Nothing is left of the mask at this mask threshold.",
+            hint="No pixel of the %d match(es) reaches %d. Lower the mask threshold; "
+                 "128 is the model's own boundary." % (len(selected), mask_threshold))
+
     contours = None
     if output_mode == "paths":
         contours = _contours_for_paths(mask_result, mask_threshold, selected)
@@ -1287,7 +1326,7 @@ def _segment(image, drawables, config, engine, interactive=True):
     options = outputs.OutputOptions(
         mode=output_mode,
         selection_op=selection_op,
-        post=outputs.PostOps(threshold=mask_threshold),
+        post=post,
         name_prefix="",
         group_name=prompt_text if engine == "text" else "",
     )
@@ -1313,8 +1352,8 @@ def _segment(image, drawables, config, engine, interactive=True):
 
     _progress(1.0, "Done")
     # What was actually written, which is not len(selected): a mask that is
-    # all below the threshold traces to no path at all, and the layer-mask
-    # output is one layer holding every instance.
+    # all below the threshold is left out, and one can be too thin to trace
+    # to a path.
     return int(applied.written)
 
 
@@ -1355,8 +1394,9 @@ def run_segment(procedure, run_mode, image, drawables, config, run_data):
             procedure, run_mode, image, drawables, config, "text", "Segment with SAM 3"
         )
 
+    if not _ui_init("sam3-gimp"):
+        return _no_display(procedure, "The SAM 3 canvas")
     try:
-        _ui_init("sam3-gimp")
         response = entry(
             None,
             image=image,
@@ -1451,7 +1491,8 @@ def _run_scriptable(procedure, run_mode, image, drawables, config, engine, title
     """
     _arm_hang_dump()
     if run_mode == Gimp.RunMode.INTERACTIVE:
-        _ui_init("sam3-gimp")
+        if not _ui_init("sam3-gimp"):
+            return _no_display(procedure, "The argument dialog")
         dialog = GimpUi.ProcedureDialog(procedure=procedure, config=config)
         try:
             dialog.set_title(title)
@@ -1574,8 +1615,9 @@ def run_setup(procedure, *args):
     _ = config  # the setup dialog keeps its own state; nothing to read yet.
     ready_before = _env_ready()
 
+    if not _ui_init("sam3-gimp-setup"):
+        return _no_display(procedure, "SAM 3 Setup")
     try:
-        _ui_init("sam3-gimp-setup")
         setup_dialog = _import_sibling("ui.setup_dialog")
         run = _need_attr(setup_dialog, "run_setup", "ui.setup_dialog")
         ok = run(None)
@@ -1610,7 +1652,14 @@ def _output_mode_choice():
     return choice
 
 
-def _add_common_arguments(procedure, max_instances_default, max_instances_max):
+#: Help for ``max-instances`` where the prompt can match many objects.
+MATCH_LIMIT_HELP = (
+    "Upper bound on how many matches to apply, best first. Raise it for "
+    "crowded scenes ('every car'); it does not affect a single object.")
+
+
+def _add_common_arguments(procedure, max_instances_default, max_instances_max,
+                          max_instances_help):
     procedure.add_boolean_argument(
         "use-projection",
         "Use visible _projection",
@@ -1656,8 +1705,7 @@ def _add_common_arguments(procedure, max_instances_default, max_instances_max):
     procedure.add_int_argument(
         "max-instances",
         "_Maximum instances",
-        "Upper bound on how many matches to apply, best first. Raise it for "
-        "crowded scenes ('every car'); it does not affect a single object.",
+        max_instances_help,
         1,
         max_instances_max,
         max_instances_default,
@@ -1765,7 +1813,7 @@ class Sam3Plugin(Gimp.PlugIn):
         # the last prompt, thresholds and output mode for the canvas dialog, and
         # the procedure has something to fall back to if the canvas is missing.
         _add_text_argument(procedure)
-        _add_common_arguments(procedure, 64, 256)
+        _add_common_arguments(procedure, 64, 256, MATCH_LIMIT_HELP)
         return procedure
 
     def _create_segment_by_text(self, name):
@@ -1783,7 +1831,7 @@ class Sam3Plugin(Gimp.PlugIn):
             menu=False,  # PDB / Script-Fu only; the canvas is the menu entry
         )
         _add_text_argument(procedure)
-        _add_common_arguments(procedure, 64, 256)
+        _add_common_arguments(procedure, 64, 256, MATCH_LIMIT_HELP)
         return procedure
 
     def _create_segment_by_points(self, name):
@@ -1815,7 +1863,12 @@ class Sam3Plugin(Gimp.PlugIn):
             "",
             GObject.ParamFlags.READWRITE,
         )
-        _add_common_arguments(procedure, 1, 8)
+        _add_common_arguments(
+            procedure, 1, 8,
+            "How many alternative readings of the object to ask for (the whole, "
+            "a part, a smaller part), best first. Channels, layer group and "
+            "paths get one item for each; a selection or a layer mask uses only "
+            "the best.")
         return procedure
 
     def _create_setup(self, name):

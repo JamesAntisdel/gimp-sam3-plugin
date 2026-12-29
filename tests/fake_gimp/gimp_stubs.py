@@ -36,8 +36,14 @@ What is modelled faithfully
   ``flatten()`` returns ``None`` when no layer is visible.
 * A call the PDB refuses returns ``False`` and is listed in
   :data:`Gimp.refusals`: applying the mask of a group or of a layer with
-  locked pixels, adding a second mask, removing one that is not there.
-  Checked against GIMP 3.2.8, which also shows the user a message for each.
+  locked pixels, adding a second mask, removing one that is not there, an
+  alpha channel for a group or for locked pixels, moving a layer whose
+  position is locked.  Checked against GIMP 3.2.8, which also shows the user
+  a message for each.
+* Gray comes in two kinds, perceptual ``Y'`` and linear ``Y``, and converting
+  between them changes the bytes (128 becomes 55).  A channel is ``Y'`` only
+  in an image of ``Precision.U8_NON_LINEAR``; the selection and layer masks
+  are linear in every image.
 * Item names are marshalled like PyGObject marshals a ``gchar *``: a name
   that cannot be encoded as UTF-8 raises ``UnicodeEncodeError``.
 * ``Gimp.Path`` and the image's path list, enough for vector-path output.
@@ -49,7 +55,9 @@ What is deliberately *not* faithful  (do not assert on these)
   on interpolated edge values.
 * Colour management: ``"R'G'B' u8"`` and ``"RGB u8"`` are treated as the same
   bytes.  Gray<->colour uses Rec.601 luma on the primed values.
-* Layer modes other than NORMAL, indexed images, and precisions other than u8.
+* Layer modes other than NORMAL, and indexed images.
+* Bit depth: every drawable holds 8-bit samples, whatever the image's
+  precision; only linear versus perceptual is modelled, and only for gray.
 * ``Gimp.Image.flatten()`` composites onto the context background colour, which
   is what GIMP does, but the stub does no gamma-correct blending.
 
@@ -111,8 +119,29 @@ def format_components(fmt) -> int:
     return _info(fmt)[0]
 
 
+def _format_name(fmt) -> str:
+    return fmt if isinstance(fmt, str) else fmt.name
+
+
+def _is_linear_gray(fmt) -> bool:
+    return _format_name(fmt) in ("Y u8", "YA u8")
+
+
 def _same_layout(a, b) -> bool:
-    return _info(a) == _info(b)
+    return _info(a) == _info(b) and _is_linear_gray(a) == _is_linear_gray(b)
+
+
+def _srgb_to_linear(v):
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def _linear_to_srgb(v):
+    return v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055
+
+
+#: ``bytes.translate`` tables between perceptual (Y') and linear (Y) gray.
+_TO_LINEAR = bytes(int(round(_srgb_to_linear(i / 255.0) * 255)) for i in range(256))
+_TO_PERCEPTUAL = bytes(int(round(_linear_to_srgb(i / 255.0) * 255)) for i in range(256))
 
 
 def _luma(rgba: bytes, n: int) -> bytes:
@@ -128,6 +157,8 @@ def _to_rgba(data, fmt, n: int) -> bytearray:
     out = bytearray(n * 4)
     if gray:
         y = bytes(data[0::comps])
+        if _is_linear_gray(fmt):
+            y = y.translate(_TO_PERCEPTUAL)
         out[0::4] = y
         out[1::4] = y
         out[2::4] = y
@@ -143,7 +174,8 @@ def _from_rgba(rgba, fmt, n: int) -> bytes:
     comps, alpha, gray = _info(fmt)
     out = bytearray(n * comps)
     if gray:
-        out[0::comps] = _luma(rgba, n)
+        y = _luma(rgba, n)
+        out[0::comps] = y.translate(_TO_LINEAR) if _is_linear_gray(fmt) else y
     else:
         out[0::comps] = bytes(rgba[0::4])
         out[1::comps] = bytes(rgba[1::4])
@@ -374,6 +406,16 @@ class ImageBaseType(object):
     RGB = 0
     GRAY = 1
     INDEXED = 2
+
+
+class Precision(object):
+    """``Gimp.Precision``, the members a test has a use for."""
+
+    U8_LINEAR = 100
+    U8_NON_LINEAR = 150
+    U16_LINEAR = 200
+    U16_NON_LINEAR = 250
+    FLOAT_LINEAR = 600
 
 
 class ImageType(object):
@@ -665,6 +707,9 @@ class Drawable(_Item):
         self._offsets = [int(offsets[0]), int(offsets[1])]
         self.visible = True
         self.opacity = 100.0
+        self.lock_content = False
+        self.lock_position = False
+        self.lock_visibility = False
         self.updates = []
 
     # -- geometry ---------------------------------------------------------- #
@@ -679,7 +724,30 @@ class Drawable(_Item):
         return (True, self._offsets[0], self._offsets[1])
 
     def set_offsets(self, x, y):
+        if self.lock_position:
+            return _refuse("gimp-layer-set-offsets", "the layer's position is locked")
         self._offsets = [int(x), int(y)]
+        return True
+
+    def get_lock_content(self):
+        return self.lock_content
+
+    def set_lock_content(self, lock):
+        self.lock_content = bool(lock)
+        return True
+
+    def get_lock_position(self):
+        return self.lock_position
+
+    def set_lock_position(self, lock):
+        self.lock_position = bool(lock)
+        return True
+
+    def get_lock_visibility(self):
+        return self.lock_visibility
+
+    def set_lock_visibility(self, lock):
+        self.lock_visibility = bool(lock)
         return True
 
     # -- pixels ------------------------------------------------------------ #
@@ -723,7 +791,9 @@ class Drawable(_Item):
         return self.visible
 
     def set_visible(self, visible):
-        self.visible = bool(visible)
+        """Ignored under a visibility lock -- and GIMP still answers True."""
+        if not self.lock_visibility:
+            self.visible = bool(visible)
         return True
 
     def get_opacity(self):
@@ -757,7 +827,6 @@ class Layer(Drawable):
         self.mask = None
         self.edit_mask = False
         self.apply_mask = False
-        self.lock_content = False
 
     # -- constructors ------------------------------------------------------ #
     @staticmethod
@@ -777,6 +846,8 @@ class Layer(Drawable):
         layer."""
         dup.visible = self.visible
         dup.lock_content = self.lock_content
+        dup.lock_position = self.lock_position
+        dup.lock_visibility = self.lock_visibility
         dup.mode = self.mode
         dup.opacity = self.opacity
         if self.mask is not None:
@@ -862,6 +933,10 @@ class Layer(Drawable):
     def add_alpha(self):
         """``gimp_layer_add_alpha`` -- promote RGB to RGBA (opaque)."""
         Gimp.calls.append(("Layer.add_alpha", (self._name,)))
+        if self.is_group():
+            return _refuse("gimp-layer-add-alpha", "a group has no pixels of its own")
+        if self.lock_content:
+            return _refuse("gimp-layer-add-alpha", "the layer's pixels are locked")
         if self.image_type == ImageType.RGB_IMAGE:
             new_type = ImageType.RGBA_IMAGE
         elif self.image_type == ImageType.GRAY_IMAGE:
@@ -951,13 +1026,6 @@ class Layer(Drawable):
         if self.mask is None:
             return _refuse("gimp-layer-set-apply-mask", "the layer has no mask")
         self.apply_mask = bool(apply)
-        return True
-
-    def get_lock_content(self):
-        return self.lock_content
-
-    def set_lock_content(self, lock):
-        self.lock_content = bool(lock)
         return True
 
     def remove_mask(self, mode=MaskApplyMode.DISCARD):
@@ -1066,8 +1134,12 @@ Drawable.transform_scale = _drawable_transform_scale
 
 
 class Channel(Drawable):
-    def __init__(self, image, name, width, height, offsets=(0, 0)):
-        Drawable.__init__(self, image, name, width, height, "Y' u8", offsets)
+    def __init__(self, image, name, width, height, offsets=(0, 0), fmt=None):
+        """``fmt`` defaults to the image's channel format (``gimp-babl.c``)."""
+        if fmt is None:
+            perceptual = image.get_precision() == Precision.U8_NON_LINEAR
+            fmt = "Y' u8" if perceptual else "Y u8"
+        Drawable.__init__(self, image, name, width, height, fmt, offsets)
         self.show_masked = False
         self.color = Color("black")
 
@@ -1092,7 +1164,7 @@ class LayerMask(Channel):
     """
 
     def __init__(self, image, name, width, height, offsets=(0, 0)):
-        Channel.__init__(self, image, name, width, height, offsets)
+        Channel.__init__(self, image, name, width, height, offsets, "Y u8")
         self._layer = None
 
     def copy(self):
@@ -1249,7 +1321,9 @@ def _project(image, background=None):
 # Gimp.Image
 # --------------------------------------------------------------------------- #
 class Image(UndoModel):
-    def __init__(self, width, height, base_type=ImageBaseType.RGB):
+    def __init__(self, width, height, base_type=ImageBaseType.RGB,
+                 precision=Precision.U8_NON_LINEAR):
+        self._precision = precision
         self.id = _Item._next_id
         _Item._next_id += 1
         self._width = int(width)
@@ -1265,7 +1339,7 @@ class Image(UndoModel):
         self.undo_depth = 0
         self.undo_groups = []
         self._undo_setup()
-        self._selection = Channel(self, "Selection", self._width, self._height)
+        self._selection = Channel(self, "Selection", self._width, self._height, fmt="Y u8")
         _REGISTRY.append(self)
 
     # -- construction ------------------------------------------------------ #
@@ -1273,6 +1347,11 @@ class Image(UndoModel):
     def new(width, height, base_type):
         Gimp.calls.append(("Image.new", (width, height, base_type)))
         return Image(width, height, base_type)
+
+    @staticmethod
+    def new_with_precision(width, height, base_type, precision):
+        Gimp.calls.append(("Image.new", (width, height, base_type)))
+        return Image(width, height, base_type, precision)
 
     # -- basics ------------------------------------------------------------ #
     def get_id(self):
@@ -1291,7 +1370,7 @@ class Image(UndoModel):
         return self._valid
 
     def get_precision(self):
-        return 100  # Gimp.Precision.U8_NON_LINEAR, value irrelevant to the stubs
+        return self._precision
 
     # -- layers / channels -------------------------------------------------- #
     def get_layers(self):
@@ -1510,7 +1589,7 @@ class Image(UndoModel):
     # -- whole-image operations --------------------------------------------- #
     def duplicate(self):
         Gimp.calls.append(("Image.duplicate", (self.id,)))
-        dup = Image(self._width, self._height, self._base_type)
+        dup = Image(self._width, self._height, self._base_type, self._precision)
         for layer in self._layers:
             copy = Layer.new_from_drawable(layer, dup)
             copy.visible = layer.visible
@@ -1565,7 +1644,7 @@ class Image(UndoModel):
             )
             drawable._buffer = Buffer(0, 0, new_w, new_h, drawable.get_format(), data)
             ok, ox, oy = drawable.get_offsets()
-            drawable.set_offsets(int(round(ox * sx)), int(round(oy * sy)))
+            drawable._offsets = [int(round(ox * sx)), int(round(oy * sy))]
         self._width = int(width)
         self._height = int(height)
         return True
@@ -1948,6 +2027,7 @@ Babl = _module(
         "format": lambda name: name,
         "init": lambda: True,
         "component_count": format_components,
+        "get_name": _format_name,
     },
 )
 
@@ -1964,6 +2044,7 @@ Gimp = _module(
         "Path": Path,
         "Selection": Selection,
         "ImageBaseType": ImageBaseType,
+        "Precision": Precision,
         "ImageType": ImageType,
         "LayerMode": LayerMode,
         "MaskApplyMode": MaskApplyMode,

@@ -35,6 +35,7 @@ Division of labour with the modules either side of it:
 
 from __future__ import annotations
 
+import errno
 import hmac
 import inspect
 import ipaddress
@@ -126,6 +127,10 @@ DEFAULT_CACHE_SIZE = 3
 DEFAULT_MAX_QUEUE = 16
 #: How often the self-supervision thread checks the parent pid and the idle TTL.
 MONITOR_TICK_S = 1.0
+#: A tick later than this means the machine slept, not that the daemon idled.
+SUSPEND_GAP_S = 30.0
+#: How often :meth:`Sam3dServer.run` lets a pending signal through.
+RUN_WAIT_S = 1.0
 #: Connections served at once.  The plug-in holds a handful; beyond this a new
 #: connection is closed on accept rather than given a thread (``API.md`` §1).
 MAX_CONNECTIONS = 32
@@ -273,6 +278,10 @@ class InstanceLock:
     #: Byte locked on Windows -- past anything the file ever contains, so the
     #: pid at offset 0 stays readable by other processes.
     LOCK_OFFSET = 1 << 20
+    #: What locking raises while another process holds the lock: EWOULDBLOCK
+    #: from flock, EACCES from msvcrt.  Anything else is a lock that cannot be
+    #: used at all, such as ENOLCK on a network filesystem.
+    HELD_ERRNOS = frozenset((errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES))
 
     def __init__(self, path: Optional[os.PathLike] = None) -> None:
         self.path = str(path if path is not None else paths.lock_file())
@@ -283,12 +292,13 @@ class InstanceLock:
         return self._fd is not None
 
     def acquire(self) -> bool:
+        """True if the lock is now ours, False if another process holds it.
+
+        Raises ``OSError`` when neither can be told: the lockfile cannot be
+        opened, or the filesystem does not support locks.
+        """
         paths.ensure_dir(os.path.dirname(self.path) or ".")
-        try:
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-        except OSError as exc:
-            LOG.warning("cannot open lockfile %s: %s", self.path, exc)
-            return False
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             if os.name == "nt":
                 import msvcrt  # noqa: PLC0415
@@ -303,9 +313,11 @@ class InstanceLock:
                 import fcntl  # noqa: PLC0415
 
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except OSError as exc:
             os.close(fd)
-            return False
+            if exc.errno in self.HELD_ERRNOS:
+                return False
+            raise
         try:
             os.ftruncate(fd, 0)
             os.lseek(fd, 0, os.SEEK_SET)
@@ -594,7 +606,7 @@ class _HTTPServer(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address) -> None:  # noqa: D102
         exc = sys.exc_info()[1]
-        if isinstance(exc, (ConnectionResetError, BrokenPipeError, socket.timeout)):
+        if isinstance(exc, (ConnectionError, socket.timeout)):
             return
         LOG.debug("connection error from %s", client_address, exc_info=True)
 
@@ -654,7 +666,8 @@ class Sam3dServer:
             capacity=cache_size, release=self._release_session)
         self.started_at = time.time()
         #: ``time.monotonic()`` of the last authenticated request.  Not the
-        #: wall clock: a suspend/resume or a clock step must not read as idle.
+        #: wall clock: a clock step must not read as idle.  Nor must a
+        #: suspend, which :meth:`_monitor` makes up for.
         self.last_request_at = time.monotonic()
         self.last_error: Optional[Dict[str, Any]] = None
         self.exit_reason: Optional[str] = None
@@ -713,24 +726,33 @@ class Sam3dServer:
 
         The socket is listening *before* ``runtime.json`` appears, so a client
         that sees the file can always connect (``API.md`` §3.2).
+
+        Raises ``OSError`` if the port cannot be bound or ``runtime.json``
+        cannot be written; the caller then calls :meth:`close`.
         """
         # The first description is taken here, before anything is served and
         # before any model can be loading, so it is the one call that may
         # safely ask the engine directly.
         info = self.engine_info()
         family = socket.AF_INET6 if ":" in (self.host or "") else socket.AF_INET
-        self._httpd = _HTTPServer((self.host, self.requested_port), Sam3dHandler, self,
-                                  max_connections=self.max_connections, family=family)
-        self.jobs.start()
-        self._serve_thread = threading.Thread(
-            target=self._httpd.serve_forever, kwargs={"poll_interval": 0.2},
-            name="sam3gimpd-http", daemon=True)
-        self._serve_thread.start()
-        self._monitor_thread = threading.Thread(
-            target=self._monitor, name="sam3gimpd-monitor", daemon=True)
-        self._monitor_thread.start()
-        if self.write_runtime:
-            self._write_runtime()
+        # Under the lock, so a close() a signal asks for meanwhile runs before
+        # all of this or after it: in between, it would find no runtime.json
+        # to remove and leave the one written here behind.
+        with self._state_lock:
+            if self._shutting_down:
+                return self
+            self._httpd = _HTTPServer((self.host, self.requested_port), Sam3dHandler, self,
+                                      max_connections=self.max_connections, family=family)
+            self.jobs.start()
+            self._serve_thread = threading.Thread(
+                target=self._httpd.serve_forever, kwargs={"poll_interval": 0.2},
+                name="sam3gimpd-http", daemon=True)
+            self._serve_thread.start()
+            self._monitor_thread = threading.Thread(
+                target=self._monitor, name="sam3gimpd-monitor", daemon=True)
+            self._monitor_thread.start()
+            if self.write_runtime:
+                self._write_runtime()
         LOG.info("sam3gimpd %s (build %s) listening on %s:%d (engine=%s, idle_ttl=%.0fs, "
                  "parent=%s)", self.version, self.build, self.host, self.port, info.mode,
                  self.idle_ttl, self.parent_pid)
@@ -740,7 +762,10 @@ class Sam3dServer:
         """Serve until shutdown; returns the process exit code."""
         self.start()
         try:
-            self.wait_closed()
+            # Before Python 3.14, Windows delivers no Ctrl-C to a main thread
+            # blocked in a wait without a timeout.
+            while not self.wait_closed(RUN_WAIT_S):
+                pass
         except KeyboardInterrupt:
             self.request_shutdown(grace_ms=0, reason="keyboard-interrupt")
             self.wait_closed(timeout=5.0)
@@ -889,13 +914,17 @@ class Sam3dServer:
         )
 
     def _write_runtime(self) -> None:
+        """Publish the port and the tokens.  A failure is raised: a daemon no
+        client can find would only hold the instance lock against the next."""
         try:
             paths.atomic_write_json(self.runtime_file, self.runtime_info().to_dict(),
                                     mode=0o600)
-            self._runtime_written = True
-            LOG.info("wrote %s", self.runtime_file)
         except OSError as exc:
-            LOG.error("cannot write %s: %s", self.runtime_file, exc)
+            LOG.error("cannot write %s: %s; no client could find this daemon",
+                      self.runtime_file, exc)
+            raise
+        self._runtime_written = True
+        LOG.info("wrote %s", self.runtime_file)
 
     def _remove_runtime(self) -> None:
         """Delete ``runtime.json`` -- but only while it is still ours.
@@ -927,11 +956,20 @@ class Sam3dServer:
         the whole strategy, and the next plug-in invocation respawns.  So the
         thread must not die either: an exception in one tick is logged and
         the next tick runs as usual.
+
+        Time the machine spent asleep is not idle time.  Windows' monotonic
+        clock counts it, and it shows as a tick that comes far too late.
         """
+        last_tick = time.monotonic()
         while not self._closed.is_set():
             time.sleep(MONITOR_TICK_S)
             if self.shutting_down:
                 return
+            now = time.monotonic()
+            late, last_tick = now - last_tick - MONITOR_TICK_S, now
+            if late > SUSPEND_GAP_S:
+                # Capped at now: a request may have come in since the resume.
+                self.last_request_at = min(now, self.last_request_at + late)
             try:
                 if self.parent_pid and not pid_alive(self.parent_pid):
                     LOG.info("parent pid %d is gone; exiting", self.parent_pid)
@@ -1788,9 +1826,7 @@ class Sam3dHandler(BaseHTTPRequestHandler):
     # -- dispatch ----------------------------------------------------------- #
     def _dispatch(self, method: str) -> None:
         app = self.app
-        split = urlsplit(self.path)
-        path = unquote(split.path or "/")
-        self._query = parse_qs(split.query or "")
+        path = self.path
         self._body_read = False
         self._refused = False
         try:
@@ -1799,6 +1835,7 @@ class Sam3dHandler(BaseHTTPRequestHandler):
             # Only an authenticated request is activity.  A stranger knocking
             # on the port must not keep the daemon -- and its VRAM -- alive.
             app.touch()
+            path = self._split_target()
             if path not in _VERSION_EXEMPT_PATHS:
                 self._check_api_version()
             allowed = self._route_methods(path)
@@ -1820,8 +1857,8 @@ class Sam3dHandler(BaseHTTPRequestHandler):
                 # never a traceback, and never last_error.  The connection is
                 # closed too -- a real client has the token, and one that does
                 # not must not keep a connection slot alive with keep-alive.
-                # The path is the peer's text, unquoted: %r, so an encoded
-                # newline cannot start a forged line in the log.
+                # The path is the peer's text: %r, so no control character
+                # of it can start a forged line in the log.
                 LOG.debug("refused %s %r from %s: %s", method, path[:100],
                           self.client_address[0] if self.client_address else "?",
                           exc.code)
@@ -1830,7 +1867,8 @@ class Sam3dHandler(BaseHTTPRequestHandler):
             if exc.code == ErrorCode.METHOD_NOT_ALLOWED:
                 extra["Allow"] = ", ".join(exc.detail.get("allow", []))
             self._send_error_envelope(exc, extra)
-        except (ConnectionResetError, BrokenPipeError):
+        except ConnectionError:
+            # The peer is gone: a reset, a broken pipe, or on Windows an abort.
             self.close_connection = True
         except Exception as exc:  # noqa: BLE001
             trace_id = secrets.token_hex(6)
@@ -1840,6 +1878,16 @@ class Sam3dHandler(BaseHTTPRequestHandler):
             self._send_error_envelope(ApiError(ErrorCode.INTERNAL_ERROR,
                                                "unhandled server error",
                                                {"trace_id": trace_id}))
+
+    def _split_target(self) -> str:
+        """Split the request target: the path, with the query in ``_query``."""
+        try:
+            split = urlsplit(self.path)
+        except ValueError:                  # "http://[", say
+            raise ApiError(ErrorCode.BAD_REQUEST, "malformed request target",
+                           {"target": self.path[:100]})
+        self._query = parse_qs(split.query or "")
+        return unquote(split.path or "/")
 
     @staticmethod
     def _route_methods(path: str) -> Optional[Tuple[str, ...]]:
@@ -2058,7 +2106,8 @@ class Sam3dHandler(BaseHTTPRequestHandler):
 
     # -- responses ---------------------------------------------------------- #
     def _send(self, status: int, body: bytes, content_type: str,
-              headers: Optional[Dict[str, str]] = None) -> None:
+              headers: Optional[Dict[str, str]] = None) -> bool:
+        """Write one response.  False if the peer went away before its end."""
         self._settle_request_body()
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -2085,6 +2134,8 @@ class Sam3dHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             LOG.debug("response to %s %r abandoned: %s: %s", self.command,
                       (getattr(self, "path", None) or "")[:100], type(exc).__name__, exc)
+            return False
+        return True
 
     def _send_json(self, status: int, payload: Any,
                    headers: Optional[Dict[str, str]] = None) -> None:
@@ -2191,7 +2242,10 @@ class Sam3dHandler(BaseHTTPRequestHandler):
                            {"job_id": job_id})
         if status.state == JobState.DONE and not meta:
             job = self.app.jobs.get(job_id)
-            result = job.result if job is not None else None
+            if job is None:                 # retired since wait() returned
+                raise ApiError(ErrorCode.JOB_NOT_FOUND, "the job's result has expired",
+                               {"job_id": job_id})
+            result = job.result
             if result is None:
                 # A finished encode job has no frame: answer with the JSON
                 # status rather than inventing an empty result (§6.5).
@@ -2200,11 +2254,12 @@ class Sam3dHandler(BaseHTTPRequestHandler):
                                  "X-Sam3-Request-Id": status.request_id})
                 return
             head_len = struct.unpack_from("<I", result.frame, 8)[0]
-            self._send(200, result.frame, CONTENT_TYPE_RESULT, {
+            if self._send(200, result.frame, CONTENT_TYPE_RESULT, {
                 "X-Sam3-Job-State": status.state,
                 "X-Sam3-Header-Length": str(head_len),
                 "X-Sam3-Request-Id": status.request_id,
-            })
+            }):
+                self.app.jobs.mark_fetched(job_id)
             return
         self._send_json(200, status.to_dict(),
                         {"X-Sam3-Job-State": status.state,

@@ -107,6 +107,7 @@ __all__ = [
 # --------------------------------------------------------------------------- #
 #: babl format of the mask bytes described in API.md 8.3 -- one uint8 per pixel,
 #: row-major, top to bottom, no padding.  Exactly what Gegl.Buffer.set() wants.
+#: For a drawable that stores linear Y, see :func:`_gray_format`.
 GRAY_FORMAT = "Y' u8"
 
 _GIMP = None
@@ -560,7 +561,8 @@ class AppliedResult:
     #: path created.  0 when nothing was.
     written: int = 0
     #: Something the user should know about how the result was combined,
-    #: e.g. that Intersect met an empty selection and was treated as Replace.
+    #: e.g. that Intersect met an empty selection and was treated as Replace,
+    #: or that some masks have nothing left at the mask threshold.
     note: str = ""
 
     def summary(self) -> str:
@@ -825,13 +827,29 @@ def _new_channel(image, name: str, width: int, height: int, opacity: float = 100
     return channel
 
 
+def _gray_format(drawable) -> str:
+    """The babl format that moves mask bytes in or out of ``drawable`` unchanged.
+
+    A mask value is a coverage, not a brightness: 128 means half selected.
+    babl converts between perceptual ``Y'`` and linear ``Y``, which turns 128
+    into 55, so the bytes have to go in as whichever of the two the drawable
+    stores.  Channels are ``Y'`` only in an 8-bit non-linear image; in every
+    other precision they are linear, and layer masks always are.
+    """
+    try:
+        name = _require("Babl").get_name(drawable.get_format())
+        return GRAY_FORMAT if name.startswith("Y'") else "Y u8"
+    except Exception:  # noqa: BLE001 -- no Babl binding, or a drawable without a format
+        return GRAY_FORMAT
+
+
 def _write_gray(drawable, width: int, height: int, data: bytes,
                 x: int = 0, y: int = 0) -> None:
     """Push ``width*height`` uint8 gray bytes into a drawable at ``(x, y)``.
 
     The byte layout in ``API.md`` section 8.3 -- row-major, top to bottom,
     ``width`` bytes per row, no padding -- is precisely what ``Gegl.Buffer.set``
-    expects for the ``"Y' u8"`` format, so no repacking is needed.
+    expects for an 8-bit gray format, so no repacking is needed.
 
     The introspected arity of ``gegl_buffer_set`` is not the same in every
     GEGL build, so the three plausible spellings are tried in order and the
@@ -843,10 +861,11 @@ def _write_gray(drawable, width: int, height: int, data: bytes,
     if buf is None:
         raise OutputError("could not get a GEGL buffer for %r" % (drawable,))
     rect = Gegl.Rectangle.new(int(x), int(y), int(width), int(height))
+    fmt = _gray_format(drawable)
     attempts = (
-        lambda: buf.set(rect, GRAY_FORMAT, payload),
-        lambda: buf.set(rect, 0, GRAY_FORMAT, payload, 0),
-        lambda: buf.set(rect, 0, GRAY_FORMAT, payload, int(width)),
+        lambda: buf.set(rect, fmt, payload),
+        lambda: buf.set(rect, 0, fmt, payload, 0),
+        lambda: buf.set(rect, 0, fmt, payload, int(width)),
     )
     last: Optional[BaseException] = None
     for attempt in attempts:
@@ -890,9 +909,10 @@ def _read_gray(drawable, width: int, height: int, x: int = 0, y: int = 0) -> byt
     buf = drawable.get_buffer()
     rect = Gegl.Rectangle.new(int(x), int(y), int(width), int(height))
     abyss = getattr(getattr(Gegl, "AbyssPolicy", None), "CLAMP", None)
+    fmt = _gray_format(drawable)
     attempts = (
-        lambda: buf.get(rect, 1.0, GRAY_FORMAT, abyss),
-        lambda: buf.get(rect, 1.0, GRAY_FORMAT),
+        lambda: buf.get(rect, 1.0, fmt, abyss),
+        lambda: buf.get(rect, 1.0, fmt),
     )
     last: Optional[BaseException] = None
     for attempt in attempts:
@@ -956,6 +976,7 @@ def _ensure_zeroed(channel, width: int, height: int) -> None:
     """
     Gegl = _gegl()
     buf = channel.get_buffer()
+    fmt = _gray_format(channel)
     abyss = getattr(getattr(Gegl, "AbyssPolicy", None), "CLAMP", None)
     corners = ((0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1),
                (width // 2, height // 2))
@@ -964,9 +985,9 @@ def _ensure_zeroed(channel, width: int, height: int) -> None:
         rect = Gegl.Rectangle.new(int(cx), int(cy), 1, 1)
         try:
             try:
-                sample = _as_bytes(buf.get(rect, 1.0, GRAY_FORMAT, abyss))
+                sample = _as_bytes(buf.get(rect, 1.0, fmt, abyss))
             except TypeError:
-                sample = _as_bytes(buf.get(rect, 1.0, GRAY_FORMAT))
+                sample = _as_bytes(buf.get(rect, 1.0, fmt))
         except Exception:  # noqa: BLE001 -- cannot read: zero it to be safe
             dirty = True
             break
@@ -1639,21 +1660,25 @@ def _duplicate_for_mask(image, layer, name: str, scratch: _Scratch, parent=None,
     sitting there, and its mask is in layer space, which is why the mask is
     built from the selection (GIMP does the image-space -> layer-space
     translation itself).
+
+    The copy inherits the layer's locks, and GIMP shows the user an error for
+    every call it refuses.  So the offsets are only set if the copy lost them,
+    and a group or a layer with locked pixels gets no alpha channel, which a
+    layer mask works without.
     """
     dup = layer.copy()
     if dup is None:
         raise OutputError("could not duplicate layer %r" % (layer,))
     dup.set_name(name)
-    off_x, off_y = _get_offsets(layer)
-    _set_offsets(dup, off_x, off_y)
-    add_alpha = getattr(dup, "add_alpha", None)
-    if callable(add_alpha):
-        add_alpha()
+    if not (dup.is_group() or dup.get_lock_content()):
+        dup.add_alpha()
     if position < 0:
         position = _item_position(image, layer)
     image.insert_layer(dup, parent, position)
     scratch.created.append(("layer", dup))
-    _set_offsets(dup, off_x, off_y)
+    offsets = _get_offsets(layer)
+    if _get_offsets(dup) != offsets:
+        _set_offsets(dup, *offsets)
     return dup
 
 
@@ -2027,23 +2052,35 @@ def filter_instances(
 
     Returns ``(kept, dropped_instance_ids)``.  Separated out because the dialog
     wants to show the count before the user commits to an Apply.
+
+    An instance with no pixel at the mask threshold is in neither list: it has
+    nothing to write, and writing it anyway makes a blank channel or layer.
     """
+    kept, dropped, _empty = _sift_instances(result, post, selected)
+    return (kept, dropped)
+
+
+def _sift_instances(result: MaskResult, post: PostOps, selected: Optional[Iterable[int]]
+                    ) -> Tuple[List[Instance], List[int], List[int]]:
+    """:func:`filter_instances`, plus the ids left out for being empty."""
     # client.py decodes the wire frame; accept its objects, plain dicts, or our
     # own Instance rather than coupling to one decoder's class.
     instances = [_coerce_instance(i) for i in result.instances]
     if selected is not None:
         wanted = {int(i) for i in selected}
         instances = [i for i in instances if int(i.instance_id) in wanted]
-    if post.min_area <= 0:
-        return (instances, [])
     kept: List[Instance] = []
     dropped: List[int] = []
+    empty: List[int] = []
     for inst in instances:
-        if _source_area(inst, result.rect_for(inst), post) >= post.min_area:
-            kept.append(inst)
-        else:
+        area = _source_area(inst, result.rect_for(inst), post)
+        if area <= 0:
+            empty.append(int(inst.instance_id))
+        elif area < post.min_area:
             dropped.append(int(inst.instance_id))
-    return (kept, dropped)
+        else:
+            kept.append(inst)
+    return (kept, dropped, empty)
 
 
 def apply_result(
@@ -2088,7 +2125,7 @@ def apply_result(
     setattr(options, "_layer", layer)
     setattr(options, "_contours", contours)
 
-    instances, dropped = filter_instances(result, post, selected)
+    instances, dropped, empty = _sift_instances(result, post, selected)
     applied = AppliedResult(mode=options.mode, dropped=dropped)
 
     def log(stage: str) -> None:
@@ -2136,6 +2173,9 @@ def apply_result(
     finally:
         image.undo_group_end()
     log("undo group closed")
+    if empty:
+        note = "%d instance(s) had nothing left at this mask threshold" % len(empty)
+        applied.note = "%s; %s" % (applied.note, note) if applied.note else note
 
     if options.flush_displays:
         flush = getattr(G, "displays_flush", None)
