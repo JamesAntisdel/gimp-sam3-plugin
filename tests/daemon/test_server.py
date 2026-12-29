@@ -88,6 +88,7 @@ class FakeEngine(BaseEngine):
         self._canvas_side = canvas_side
         self._capabilities = list(capabilities)
         self.encode_gate: "threading.Event | None" = None
+        self.encode_started = threading.Event()
         self.encode_error: "BaseException | None" = None
         self.prompt_error: "BaseException | None" = None
         self.encoded_ids = []
@@ -105,6 +106,7 @@ class FakeEngine(BaseEngine):
                           models_loaded=["pcs"])
 
     def encode_image(self, image: ImageData, progress=None) -> EncodedImage:
+        self.encode_started.set()
         if self.encode_gate is not None:
             self.encode_gate.wait(10.0)
         if self.encode_error is not None:
@@ -787,6 +789,7 @@ def test_deleting_an_image_cancels_queued_jobs_and_frees_the_cache(serve):
     client = Client(serve(engine))
     try:
         _, accepted, _ = client.upload(32, 24)
+        assert engine.encode_started.wait(10.0)     # running, so not one of the queued
         _, job = _prompt_text(client, accepted["image_id"])
         status, body = client.json("DELETE", "/images/%s" % accepted["image_id"])
         assert status == 200

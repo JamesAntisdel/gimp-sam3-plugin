@@ -1947,7 +1947,9 @@ def test_a_dead_keep_alive_socket_is_replaced_by_a_proven_one(cl, daemon, rgb_im
     for sock in list(daemon.connections):
         sock.shutdown(socket.SHUT_RDWR)
     assert cl.upload_image(pixels, width, height).image_id
-    assert daemon.request_log == [("GET", "/hello"), ("GET", "/hello"), ("POST", "/images")]
+    # Windows may still hand the first attempt to the dying connection's reader.
+    assert daemon.request_log[-2:] == [("GET", "/hello"), ("POST", "/images")]
+    assert daemon.request_log.count(("GET", "/hello")) == daemon.accepted_connections == 2
 
 
 def test_a_remote_daemon_is_proved_on_every_connection_too(daemon, rgb_image):
