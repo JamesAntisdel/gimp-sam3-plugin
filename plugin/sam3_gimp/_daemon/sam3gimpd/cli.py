@@ -603,7 +603,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="exit when this pid disappears (the plug-in passes GIMP's)")
     serve.add_argument("--idle-ttl", "--idle-timeout", dest="idle_ttl", type=float,
                        # 30 minutes.  Every idle exit costs the next use a cold
-                       # start -- a 3.6 GB model load plus CUDA init -- and at
+                       # start -- a 3.4 GB model load plus CUDA init -- and at
                        # 10 minutes a real editing session paid that repeatedly.
                        default=1800.0,
                        help="exit after this many idle seconds; 0 disables")

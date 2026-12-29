@@ -212,7 +212,7 @@ def test_daemon_environ_carries_the_documented_variables(monkeypatch, tmp_path):
 
 
 def test_both_halves_respect_a_user_set_hf_home(monkeypatch, tmp_path):
-    """DESIGN.md §7 wants the 3.6 GB cache under our base dir *by default*, but a
+    """DESIGN.md §7 wants the 3.4 GB cache under our base dir *by default*, but a
     user who already keeps one HuggingFace cache should not be made to download
     the checkpoint twice.  Both sides use ``setdefault``, and they must keep
     agreeing about that -- a launcher that forced its own value while the daemon

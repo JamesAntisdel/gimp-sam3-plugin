@@ -77,8 +77,8 @@ segments the active layer alone.
 
 **Scriptable**
 
-Four procedures under `<Image>/Filters/AI Segmentation`, callable from Script-Fu, other
-plug-ins, and `gimp -i -b`:
+Four procedures, callable from Script-Fu, other plug-ins, and `gimp -i -b`. The window and
+Setup are also in the menu, under *Filters ▸ AI Segmentation*:
 
 ```
 plug-in-sam3-segment            the window above

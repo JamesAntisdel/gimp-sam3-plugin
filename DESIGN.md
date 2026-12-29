@@ -292,7 +292,7 @@ All registered as PDB procedures so it is scriptable from Script-Fu and other pl
   the vision backbone in VRAM. It has not been measured yet. If both loaded exceed ~8 GB, either
   share the backbone weights or swap engines on demand; the answer decides whether 8 GB cards
   can hold both engines at once.
-- **Weights location:** set `HF_HOME` to `%LOCALAPPDATA%\sam3-gimp\hf` so the ~3.6 GB cache lives
+- **Weights location:** set `HF_HOME` to `%LOCALAPPDATA%\sam3-gimp\hf` so the ~3.4 GB cache lives
   somewhere the Doctor panel can show and clear. Also accept a **local path** for users who
   downloaded weights another way, and convert Meta's original `sam3.pt` on request — the gated
   flow is the main friction point, so give it more than one exit.
@@ -332,7 +332,7 @@ only the daemon and its `[runtime]` extra there, never torch.
 | GIMP 3.0.0 on Windows had broken Python plug-ins (GTK/Pango runtime) | High | Require 3.0.4+; diagnostic reports the exact import failure |
 | Two engines may duplicate the backbone in VRAM | High (for 8 GB cards) | Measure; share weights or swap engines |
 | `transformers` v5 SAM3 API churn | Medium | Pin exact versions; HTTP API isolates plug-in from daemon internals |
-| 0.9B F32 ≈ 3.6 GB download | Medium | bf16 at load; check for an fp16 safetensors variant; local-path option |
+| 0.9B F32 ≈ 3.4 GB download | Medium | bf16 at load; check for an fp16 safetensors variant; local-path option |
 | Remote daemon traffic is plain HTTP | Medium | Loopback by default; SSH tunnel recommended; Setup warns on a non-loopback address |
 | Another local process on the daemon's port | Low | Bearer token, loopback `Host` check, and an identity proof in `/hello` (API.md) |
 | Checkpoint converter fetched at runtime | Low | Downloaded from a pinned `transformers` commit and checked by SHA-256 before it runs |

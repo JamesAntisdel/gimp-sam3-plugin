@@ -19,7 +19,7 @@ Layout::
         sam3gimpd.log       daemon stdout/stderr + logging (rotated)
         crash.log           last unhandled traceback
       weights.json          checkpoint location recorded by the plug-in's Setup
-      hf/                   HF_HOME (weights cache, ~3.6 GB)
+      hf/                   HF_HOME (weights cache, ~3.4 GB)
       models/               optional user-supplied local checkpoints
       venv/                 uv-managed virtualenv holding torch + sam3gimpd
       tools/                downloaded helper binaries (uv)

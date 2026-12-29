@@ -418,8 +418,8 @@ bottom of the plug-in window says what was made and where.
 |---|---|---|
 | **Selection** | Marching ants around every ticked instance, combined with your existing selection by the *Selection* combo (Replace / Add / Subtract / Intersect). | On the canvas. |
 | **Channels (one per instance)** | One saved channel per instance, named from the prompt and score (`green apple (0.93)`), hidden, at 50 % opacity. Nothing changes on the canvas. | *Windows ▸ Dockable Dialogs ▸ Channels*. Click a channel's eye to see it as an overlay; right-click ▸ *Channel to Selection* to use it. Same result as *Select ▸ Save to Channel* per object. |
-| **Layer mask** | A copy of the source layer with the union of the instances as its mask (or the layer itself, with *Duplicate layer* off). | The Layers dialog; the canvas shows the masked copy. |
-| **Layer group** | A group holding one masked copy of the source layer per instance. | The Layers dialog. |
+| **Layer mask** | A copy of the source layer with the union of the instances as its mask (or the layer itself, with *Duplicate layer* off). A mask the layer already has keeps hiding what it hid; one that is switched off is ignored. | The Layers dialog; the canvas shows the masked copy. |
+| **Layer group** | A group holding one masked copy of the source layer per instance, with an existing mask treated the same way. | The Layers dialog. |
 | **Paths (vectors)** | One vector path per instance, traced from the mask edge (marching squares, simplified, Bézier-fitted), shown on the canvas in the path colour and selected. | *Windows ▸ Dockable Dialogs ▸ Paths*. *Edit ▸ Stroke Path…* draws it; *Select ▸ From Path* makes a selection; the Paths tool edits the nodes. Thin or tiny masks may trace to nothing, and the status line says so. |
 
 There is also a scriptable, dialog-free surface for Script-Fu and batch work:
@@ -607,7 +607,8 @@ it, so the log shows at which step a mask went missing. Send those lines with a 
 | File | What is in it |
 |---|---|
 | `%LOCALAPPDATA%\sam3-gimp\logs\plugin.log` | The plug-in side: every invocation, every error. **Start here.** |
-| `%LOCALAPPDATA%\sam3-gimp\logs\sam3gimpd.log` | The daemon's own stdout/stderr, including why it failed to start. |
+| `%LOCALAPPDATA%\sam3-gimp\logs\sam3gimpd.log` | The daemon's own log. |
+| `%LOCALAPPDATA%\sam3-gimp\logs\sam3gimpd.stdio.log` | The daemon's stdout/stderr, including why it failed to start. |
 | `%LOCALAPPDATA%\sam3-gimp\logs\crash.log` | The daemon's last crash, if any. |
 | `%LOCALAPPDATA%\sam3-gimp\logs\install.log` | The Setup tab's install transcript. |
 

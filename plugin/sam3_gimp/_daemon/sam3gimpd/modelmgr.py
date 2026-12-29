@@ -38,7 +38,7 @@ Policy, from ``DESIGN.md`` §7:
   (``loaded()``, ``is_loaded()``, ``describe()``) reads a snapshot without
   taking a lock at all.
 * **Weights location.** ``HF_HOME`` is pinned under the project's base directory
-  (``paths.hf_home()``) so the Doctor panel can show and clear a ~3.6 GB cache,
+  (``paths.hf_home()``) so the Doctor panel can show and clear a ~3.4 GB cache,
   and a local checkpoint directory is accepted as the escape hatch from the
   gated-download flow.  A complete snapshot already in another hub cache
   (``$HF_HUB_CACHE``, ``~/.cache/huggingface/hub``) is found too, and every
@@ -645,7 +645,7 @@ class ModelManager:
         self._dtype_pref = dtype
         #: ``None`` means "decide at load time": offline when the weights are
         #: already cached, online otherwise.  The daemon must never block on a
-        #: 3.6 GB download it did not announce.
+        #: 3.4 GB download it did not announce.
         self.local_files_only = local_files_only
         # Never silent: without a logger a minute-long cold start leaves no
         # trace at all and looks like a hang.

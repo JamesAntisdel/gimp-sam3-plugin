@@ -1646,7 +1646,7 @@ class MainDialog(Gtk.Dialog):
             return False  # stale (API.md §10)
         self._progress.set_fraction(max(0.0, min(1.0, fraction)))
         if str(stage).startswith("loading"):
-            # A cold start: the daemon is reading a 3.6 GB checkpoint and
+            # A cold start: the daemon is reading a 3.4 GB checkpoint and
             # initialising CUDA.  Named, so it does not read as a freeze.
             self._progress.set_text("Loading model (first use after start; can take a minute)…")
         else:

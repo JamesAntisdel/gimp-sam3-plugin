@@ -1258,6 +1258,10 @@ def _pseudo_daemon():
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
                              "serve", "--no-stderr-log"])
     try:
+        # Just after the exec its command line can still read as empty.
+        deadline = time.time() + 5.0
+        while L._daemon_process(proc.pid, not_after=None) is False and time.time() < deadline:
+            time.sleep(0.01)
         yield proc
     finally:
         if proc.poll() is None:
