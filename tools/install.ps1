@@ -41,7 +41,7 @@
     from the PyTorch index alone, then the daemon's [runtime] extra
     (transformers and friends, no torch) from PyPI. Without it the venv can
     still serve --stub mode, which is enough to prove the whole pipeline works
-    before committing to a 3 GB download.
+    before committing to a 2 GB download.
 
 .PARAMETER Accelerator
     Which torch flavour -Torch installs: 'cuda' (default; NVIDIA, CUDA 13.0

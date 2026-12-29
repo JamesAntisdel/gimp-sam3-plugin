@@ -650,7 +650,10 @@ class TestConverterEnvironment:
     ``TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1`` (exported by many torch users)
     ``torch.load`` would unpickle arbitrary objects."""
 
-    STANDIN = (b"import os\nprint('POLICY no=%r force=%r' % ("
+    STANDIN = (b"import os\nload_original_state_dict = None\n"
+               b"class Sam3VideoModel:\n    load_state_dict = save_pretrained = None\n"
+               b"if __name__ == \"__main__\":\n"
+               b"    print('POLICY no=%r force=%r' % ("
                b"os.environ.get('TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD'), "
                b"os.environ.get('TORCH_FORCE_WEIGHTS_ONLY_LOAD')))\n")
 

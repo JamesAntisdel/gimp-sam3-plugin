@@ -245,6 +245,24 @@ def test_weights_download_runs_in_the_chosen_environment(sam3_home, monkeypatch,
 # --------------------------------------------------------------------------- #
 # the existing-environment row records the truth
 # --------------------------------------------------------------------------- #
+def test_a_recorded_folder_without_the_tracker_is_explained(sam3_home, tmp_path):
+    sd = _dialog_module()
+    bs = sd.bootstrap
+    for name in ("config.json", "processor_config.json", "tokenizer.json"):
+        (tmp_path / name).write_text("{}")
+    header = b'{"detr_decoder.w": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]}}'
+    (tmp_path / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header)
+    bs._atomic_write_json(bs.weights_config_file(), {"local_path": str(tmp_path)})
+    dlg = sd.SetupDialog(page="weights")
+    try:
+        _pump(0.3)
+        text = dlg._local_status.get_text()
+        assert str(tmp_path) in text and "convert the sam3.pt again" in text
+        assert "not on this computer" in dlg._weights_summary.get_text()
+    finally:
+        dlg.destroy()
+
+
 def test_install_here_updates_the_recorded_daemon_flag(sam3_home, monkeypatch, tmp_path):
     """Use (no daemon yet), then Install sam3gimpd here: the row said the
     daemon was there, but settings kept python_has_daemon False, so the

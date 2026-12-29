@@ -58,7 +58,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 __all__ = [
     # constants
@@ -433,7 +433,7 @@ def cuda_driver_warning(accel: "Accelerator") -> Optional[str]:
     """A sentence for the Setup dialog when the driver is too old for the
     CUDA 13.0 wheels, else ``None``.  A warning, not a blocker: the install
     itself succeeds, it is the first model load that would fail -- after a
-    3 GB download."""
+    2 GB download."""
     if accel.kind != "cuda":
         return None
     driver = str(accel.detail.get("driver_version") or "")
@@ -539,7 +539,7 @@ def detect_accelerator(
     """Decide which torch flavour to install.
 
     ``SAM3_FORCE_DEVICE`` short-circuits everything -- useful when a user has a
-    GPU we mis-detect, and the difference between a 2.5 GB CUDA wheel and a
+    GPU we mis-detect, and the difference between a 2 GB CUDA wheel and a
     200 MB CPU wheel is worth an escape hatch.
     """
     env = os.environ if env is None else env
@@ -1433,6 +1433,7 @@ def _weights_step(python: str) -> InstallStep:
         weight=8.0,
         detail=SAM3_REPO_ID,
         satisfied=weights_present,
+        after=_forget_trackerless_weights,
     )
 
 
@@ -1488,23 +1489,12 @@ def _write_torch_marker(extra: str, index_url: Optional[str]) -> None:
     })
 
 
-def _legacy_torch_extra() -> Optional[str]:
-    """The accelerator of a venv built before the marker existed, when torch
-    came in with the daemon's own extra: the journal recorded that extra, and
-    the daemon step completing means torch arrived with it."""
-    st = InstallState.from_json(_read_json(state_file()))
-    if (st.version == STATE_VERSION and st.extra in ACCELERATOR_KINDS
-            and "sam3gimpd" in st.completed and os.path.exists(sam3d_executable())
-            and os.path.exists(venv_python())):
-        return st.extra
-    return None
-
-
 def installed_torch_extra() -> Optional[str]:
     """The accelerator whose torch the managed venv holds (``"cuda"``,
     ``"cpu"`` ...), or ``None`` when that is unknown or the pins it was
     installed with are not today's :data:`TORCH_REQUIREMENTS` -- either way
-    the torch step has to run."""
+    the torch step has to run.  A venv without a marker predates it, and so
+    holds an older torch than today's pins."""
     if not os.path.exists(venv_python()):
         return None
     marker = _read_json(torch_marker_file())
@@ -1513,7 +1503,7 @@ def installed_torch_extra() -> Optional[str]:
             return None
         extra = marker.get("extra")
         return str(extra) if extra else None
-    return _legacy_torch_extra()
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -1747,7 +1737,7 @@ class CommandRunner:
 
     Streams merged stdout+stderr line by line to ``on_line`` so the setup
     dialog's log view fills in live (uv's resolver output is the only feedback a
-    user gets during a 2.5 GB torch download).  Tests replace this object
+    user gets during a 2 GB torch download).  Tests replace this object
     wholesale and assert on ``argv``.
 
     ``timeout`` and ``cancel`` are honoured within a tenth of a second whether
@@ -2269,7 +2259,7 @@ _TOKEN_RE = re.compile(r"^hf_[A-Za-z0-9]{20,}$")
 def validate_hf_token(
     token: str, *, opener: Optional[Callable[..., Any]] = None, timeout: float = 15.0
 ) -> Dict[str, Any]:
-    """Check a HuggingFace token *before* starting a 3.6 GB download.
+    """Check a HuggingFace token *before* starting a 3.4 GB download.
 
     Returns ``{ok, name, message, status}``.  Shape-checks locally first so an
     obvious paste error ("hf_..." truncated, or the whole URL pasted) is caught
@@ -2456,6 +2446,46 @@ def _checkpoint_complete(path: str) -> bool:
         return False
 
 
+#: The longest header the safetensors format allows.
+_SAFETENSORS_HEADER_MAX = 100_000_000
+
+
+def _tensor_names(path: str) -> Set[str]:
+    """Names of the tensors ``from_pretrained`` finds in ``path``, or an empty
+    set when they cannot be told.
+
+    Reads no tensor: a safetensors file starts with the length of its header
+    (8 bytes, little-endian) and the header, JSON keyed by tensor name.  A
+    checkpoint in several files has an index with the same names.
+    """
+    try:
+        with open(os.path.join(path, "model.safetensors"), "rb") as fh:
+            size = int.from_bytes(fh.read(8), "little")
+            if size > _SAFETENSORS_HEADER_MAX:
+                return set()
+            names = json.loads(fh.read(size).decode("utf-8"))
+    except FileNotFoundError:
+        index = _read_json(os.path.join(path, "model.safetensors.index.json"))
+        names = index.get("weight_map") if isinstance(index, dict) else None
+    except (OSError, ValueError):
+        return set()
+    return set(names) if isinstance(names, dict) else set()
+
+
+def _lacks_tracker(path: str) -> bool:
+    """Do the weights in ``path`` lack the tracker, the half of SAM 3 that
+    answers clicks and boxes?
+
+    ``convert_sam3_to_hf.py``, which earlier versions of this plug-in ran,
+    leaves it out.  A tracker saved under a doubled prefix is as good as
+    missing: ``Sam3TrackerModel`` does not find it.
+    """
+    names = _tensor_names(path)
+    return bool(names) and not any(
+        name.startswith("tracker_model.") and not name.startswith("tracker_model.tracker_model.")
+        for name in names)
+
+
 def inspect_local_weights(path: str) -> Dict[str, Any]:
     """Validate a user-supplied checkpoint directory.
 
@@ -2506,6 +2536,13 @@ def inspect_local_weights(path: str) -> Dict[str, Any]:
             "the whole checkpoint, not just the weight file." % " or ".join(missing)
         )
         return result
+    if _lacks_tracker(path):
+        result["message"] = (
+            "The weights in that folder lack the part of SAM 3 that answers clicks and "
+            "boxes. A sam3.pt converted by an earlier version of this plug-in is like "
+            "that: convert the sam3.pt again."
+        )
+        return result
     result["ok"] = True
     result["message"] = "Found %d weight file(s) and the model's config files." % len(weights)
     return result
@@ -2529,6 +2566,15 @@ def clear_local_weights() -> None:
         os.remove(weights_config_file())
     except OSError:
         pass
+
+
+def _forget_trackerless_weights() -> None:
+    """After a download, drop a recorded folder that lacks the tracker: the
+    daemon would still load it before the downloaded checkpoint."""
+    obj = _read_json(weights_config_file())
+    recorded = obj.get("local_path") if isinstance(obj, dict) else None
+    if isinstance(recorded, str) and _lacks_tracker(recorded):
+        clear_local_weights()
 
 
 def local_weights_path() -> Optional[str]:
@@ -2633,11 +2679,13 @@ def weights_location() -> Optional[str]:
     Only a complete checkpoint counts (:data:`_WEIGHT_MARKERS`): an aborted
     download leaves the cache tree behind, and ``hf download facebook/sam3
     sam3.pt`` leaves a snapshot holding only the original checkpoint, which
-    ``Sam3Model.from_pretrained`` cannot load.
+    ``Sam3Model.from_pretrained`` cannot load.  A local folder that lacks the
+    tracker is what the daemon picks and then refuses, so nothing after it
+    counts either.
     """
     for path in _local_checkpoint_candidates():
         if _checkpoint_complete(path):
-            return path
+            return None if _lacks_tracker(path) else path
     repo = "models--" + SAM3_REPO_ID.replace("/", "--")
     for root in hub_cache_roots():
         found = _hub_snapshot(os.path.join(root, repo))
@@ -2674,14 +2722,18 @@ ORIGINAL_CHECKPOINT_NAMES = ("sam3.pt", "sam3.1.pt", "sam3_base.pt")
 #: converter needs *only* the .pt.  It builds the config itself and takes the
 #: tokenizer from ``openai/clip-vit-base-patch32``, which is public.  So a user
 #: holding sam3.pt can get a working checkpoint without a HuggingFace account,
-#: without accepting Meta's terms again, and without a 3.6 GB download.
+#: without accepting Meta's terms again, and without a 3.4 GB download.
 #:
 #: It has to be fetched: transformers' release process strips conversion
-#: scripts, so ``convert_sam3_to_hf.py`` is in no released wheel -- not even
-#: at the ``v5.16.1`` tag, whose tree lacks it.  It is fetched from one fixed
-#: commit, the last to change the file, which is an ancestor of ``v5.16.1``;
-#: that file imports nothing beyond argparse/gc/os/regex/torch and transformers
-#: symbols 5.16.1 has, and runs standalone.  It is Apache-2.0.
+#: scripts, so ``convert_sam3_video_to_hf.py`` is in no released wheel -- not
+#: even at the ``v5.16.1`` tag, whose tree lacks it.  It is fetched from one
+#: fixed commit, an ancestor of ``v5.16.1``; that file imports nothing beyond
+#: argparse/gc/os/regex/torch and transformers symbols 5.16.1 has, and runs
+#: standalone.  It is Apache-2.0.
+#:
+#: This is the script for the *whole* model, detector and tracker, which is the
+#: layout of the facebook/sam3 repo.  Its neighbour ``convert_sam3_to_hf.py``
+#: saves the detector alone, and the tracker answers clicks and boxes.
 #:
 #: The commit pins *where*; :data:`CONVERT_SCRIPT_SHA256` pins *what*.  The
 #: bytes are checked against it after every download and on every read of the
@@ -2690,9 +2742,55 @@ ORIGINAL_CHECKPOINT_NAMES = ("sam3.pt", "sam3.1.pt", "sam3_base.pt")
 CONVERT_SCRIPT_COMMIT = "22278df3198c4219f033f2a4b0931da3e5c21af4"
 CONVERT_SCRIPT_URL = (
     "https://raw.githubusercontent.com/huggingface/transformers/%s/"
-    "src/transformers/models/sam3/convert_sam3_to_hf.py" % CONVERT_SCRIPT_COMMIT
+    "src/transformers/models/sam3_video/convert_sam3_video_to_hf.py" % CONVERT_SCRIPT_COMMIT
 )
-CONVERT_SCRIPT_SHA256 = "d6bf4a6e3703fb677b16e8f6020556ba1d9aff74a6019a67ecc028ea5e3e813e"
+CONVERT_SCRIPT_SHA256 = "ab79bccca4a228744179c7f3cde7f7abe5421fd29509d1f8ecfdee13c2a7911d"
+
+#: The line of the converter that :data:`CONVERT_FIXES` goes in front of.
+_CONVERT_MAIN = 'if __name__ == "__main__":\n'
+
+#: Code added to the verified converter, just before it runs ``main()``.  The
+#: script alone does not turn the published ``sam3.pt`` into a working folder:
+#:
+#: * it knows the tensors by Meta's internal names, while the published file
+#:   says ``detector.`` and ``tracker.``;
+#: * transformers 5.16.1 saves the tracker as ``tracker_model.tracker_model.``,
+#:   where ``Sam3TrackerModel`` does not find it, unless ``save_original_format``
+#:   is off;
+#: * it only warns about weights it could not fill, which are then random.
+CONVERT_FIXES = '''\
+_load = load_original_state_dict
+_fill = Sam3VideoModel.load_state_dict
+_save = Sam3VideoModel.save_pretrained
+
+
+def load_original_state_dict(path):
+    state = _load(path)
+    for old, new in (("detector.", "sam3_model."), ("tracker.", "sam2_predictor.model.")):
+        for key in [k for k in state if k.startswith(old)]:
+            state[new + key[len(old):]] = state.pop(key)
+    if not any(k.startswith("sam2_predictor.model.") for k in state):
+        raise SystemExit("This is not an original SAM 3 checkpoint: it has no tracker weights.")
+    return state
+
+
+def _fill_all(self, *args, **kwargs):
+    result = _fill(self, *args, **kwargs)
+    if result.missing_keys:
+        raise SystemExit("This checkpoint lacks %d of the weights SAM 3 needs, such as %s."
+                         % (len(result.missing_keys), result.missing_keys[0]))
+    return result
+
+
+def _save_plain(self, path):
+    return _save(self, path, save_original_format=False)
+
+
+Sam3VideoModel.load_state_dict = _fill_all
+Sam3VideoModel.save_pretrained = _save_plain
+
+
+'''
 
 #: The converter calls ``torch.load(path, map_location="cpu")`` without
 #: ``weights_only``.  From torch 2.6 that defaults to True -- tensors only; on
@@ -2713,7 +2811,7 @@ CONVERT_ENV: Dict[str, Optional[str]] = {
 
 def convert_script_cache() -> str:
     """Local copy of the fetched converter."""
-    return os.path.join(base_dir(), "tools", "convert_sam3_to_hf.py")
+    return os.path.join(base_dir(), "tools", "convert_sam3_video_to_hf.py")
 
 
 def _converter_verified(body: bytes) -> bool:
@@ -2797,6 +2895,12 @@ def convert_script_source(
         pass
     return {"ok": True, "source": body.decode("utf-8"),
             "message": "fetched the converter (%d bytes, sha256 verified)" % len(body)}
+
+
+def conversion_program(source: str) -> str:
+    """The verified converter with :data:`CONVERT_FIXES` in it."""
+    body, main, rest = source.rpartition(_CONVERT_MAIN)
+    return body + CONVERT_FIXES + main + rest
 
 
 def convert_checkpoint_command(python: str, checkpoint: str, out_dir: str,
@@ -2943,7 +3047,8 @@ def convert_original_checkpoint(
     os.makedirs(os.path.dirname(out_dir) or ".", exist_ok=True)
     argv = convert_checkpoint_command(python, checkpoint, out_dir)
     result = runner.run(argv, on_line=on_line, timeout=timeout,
-                        input_text=fetched["source"], cancel=cancel, env=dict(CONVERT_ENV))
+                        input_text=conversion_program(fetched["source"]), cancel=cancel,
+                        env=dict(CONVERT_ENV))
     if cancel is not None and cancel.is_set():
         out["message"] = "Conversion cancelled."
         return out
@@ -3149,7 +3254,8 @@ def inspect_environment(
     venv_ok = os.path.exists(venv_python())
     sam3d_ok = os.path.exists(sam3d_executable())
     local = local_weights_path()
-    weights_ok = weights_present()
+    weights = weights_location()
+    weights_ok = weights is not None
     runtime = read_runtime()
     daemon_pid = int(runtime["pid"]) if runtime else None
     daemon_running = bool(runtime) and pid_alive(daemon_pid or 0)
@@ -3176,7 +3282,7 @@ def inspect_environment(
         venv_present=venv_ok,
         sam3d_present=sam3d_ok,
         weights_present=weights_ok,
-        weights_source=(("local:%s" % local) if local and _checkpoint_complete(local)
+        weights_source=(("local:%s" % local) if local and local == weights
                         else ("hf" if weights_ok else None)),
         daemon_running=daemon_running,
         daemon_pid=daemon_pid,
@@ -3267,13 +3373,6 @@ class Installer:
     def run(self) -> InstallOutcome:
         started = time.time()
         ensure_layout()
-        if self.journal and self.plan.step("torch") is not None:
-            # A venv built before the torch marker existed: record what the
-            # old journal knew before this run overwrites it.
-            if _read_json(torch_marker_file()) is None:
-                legacy = _legacy_torch_extra()
-                if legacy:
-                    _write_torch_marker(legacy, torch_index_url(legacy))
         self.state.fingerprint = plan_fingerprint(self.plan)
         self.state.accelerator = self.plan.accelerator.kind
         self.state.extra = self.plan.extra

@@ -535,8 +535,11 @@ def cmd_download(args: argparse.Namespace) -> int:
     sys.stderr.write("sam3gimpd: downloading %s into %s ...\n"
                      % (args.repo_id, target or os.environ["HF_HOME"]))
     try:
+        # Not the pickles: the repo also holds the original sam3.pt, which is
+        # as large as model.safetensors and which the daemon never loads.
         where = snapshot_download(repo_id=args.repo_id, token=token,
-                                  local_dir=target, revision=args.revision)
+                                  local_dir=target, revision=args.revision,
+                                  ignore_patterns=["*.pt", "*.pth", "*.bin", "*.ckpt", "*.pkl"])
     except Exception as exc:  # noqa: BLE001 -- the hub raises many types
         name = type(exc).__name__
         text = str(exc)

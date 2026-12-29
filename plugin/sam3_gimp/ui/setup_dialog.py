@@ -13,7 +13,7 @@ this dialog has exactly three jobs and shows them as three tabs:
               GIMP is indistinguishable from a crash.
 **Weights**   the SAM 3 checkpoint is **gated** on HuggingFace.  Explained
               in plain words, with a link to accept Meta's terms, a token
-              box that is validated *before* a 3.6 GB download starts --
+              box that is validated *before* a 3.4 GB download starts --
               and a second exit for people who already have the files on
               disk.
 **Doctor**    device, VRAM, dtype, versions, daemon status, last crash log,
@@ -851,7 +851,7 @@ class SetupDialog(Gtk.Dialog):
         """Point the plug-in at an interpreter the user already has.
 
         Someone with a working PyTorch + CUDA install should not be made to
-        download another 2.5 GB of it, and should not have to set an environment
+        download another 2 GB of it, and should not have to set an environment
         variable to say so.  ``SAM3D_COMMAND`` still exists for developers; this
         is the same capability with a file chooser in front of it.
         """
@@ -1191,7 +1191,7 @@ class SetupDialog(Gtk.Dialog):
         self._token_status = _dim("")
         token_box.pack_start(self._token_status, False, False, 0)
 
-        self._download_button = Gtk.Button(label="Download weights (~3.6 GB)")
+        self._download_button = Gtk.Button(label="Download weights (~3.4 GB)")
         self._download_button.set_sensitive(False)
         self._download_button.set_halign(Gtk.Align.START)
         self._download_button.connect("clicked", self._on_download_weights)
@@ -1239,7 +1239,7 @@ class SetupDialog(Gtk.Dialog):
 
         local_box.pack_start(
             _dim("Have the .pt Meta ships? Convert it here -- no HuggingFace "
-                 "account, no terms to accept, no 3.6 GB download. Needs the "
+                 "account, no terms to accept, no 3.4 GB download. Needs the "
                  "environment installed first, since conversion runs in it. "
                  "The converter is in no released transformers, so it is fetched "
                  "on first use from one fixed transformers commit and run only if it "
@@ -1469,9 +1469,9 @@ class SetupDialog(Gtk.Dialog):
         # weights page
         local = bootstrap.local_weights_path()
         if local:
-            self._local_status.set_markup(
-                '<span alpha="70%%">Using: %s</span>' % GLib.markup_escape_text(local)
-            )
+            found = bootstrap.inspect_local_weights(local)
+            self._local_status.set_markup('<span alpha="70%%">%s</span>' % GLib.markup_escape_text(
+                "Using: %s" % local if found["ok"] else "%s: %s" % (local, found["message"])))
         else:
             self._local_status.set_markup('<span alpha="70%">No local folder configured.</span>')
         if report.weights_present:
@@ -1879,7 +1879,7 @@ class SetupDialog(Gtk.Dialog):
         self._log.clear()
         self._progress.set_fraction(0.0)
         self._cancel_button.set_sensitive(True)
-        self._set_status("Downloading the SAM 3 checkpoint (~3.6 GB).")
+        self._set_status("Downloading the SAM 3 checkpoint (~3.4 GB).")
 
         plan = bootstrap.build_weights_plan(python, accelerator=self._report.accelerator)
         cancel = threading.Event()

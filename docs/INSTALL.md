@@ -17,13 +17,13 @@ with [Troubleshooting](#troubleshooting) and the plug-in log described there.
 | **GIMP 3.0.4 or newer** | **Not 3.0.0.** That release shipped a broken Python/GTK runtime on Windows and Python plug-ins simply do not load. Check *Help ▸ About*. |
 | Windows 10 or 11, 64-bit | |
 | An NVIDIA GPU | CUDA 13.0 wheels are installed by default; they need NVIDIA driver 580 or newer. CPU-only works but is slow and is not the tested path. |
-| ~8 GB free disk | ~3.6 GB of model weights plus a torch virtualenv. |
+| ~8 GB free disk | ~3.4 GB of model weights plus a torch virtualenv of 3 to 4.5 GB. |
 | A HuggingFace account | The SAM 3 weights are **gated**; you must accept Meta's terms yourself. See [Tab 2](#tab-2--sam-3-weights). |
 | Internet | For the one-time install. Afterwards everything is local. |
 
 You do **not** need Python installed — the installer downloads its own pinned interpreter.
 But if you *already* have a working PyTorch + CUDA environment, use it instead and skip the
-3 GB download: see [2b](#2b-using-an-environment-you-already-have).
+2 GB download: see [2b](#2b-using-an-environment-you-already-have).
 
 **You do not need to clone, download or build SAM 3 itself.** There is no Meta repository to
 check out and nothing to compile. SAM 3 runs through the `transformers` library, which Setup
@@ -123,7 +123,7 @@ what it did. Useful flags:
 | `-GimpVersion 3.0` | Target a specific GIMP config directory instead of the newest one found. |
 | `-Clean` | Delete the existing `sam3_gimp` folder first instead of merging into it. |
 | `-SetupVenv` | Also build `%LOCALAPPDATA%\sam3-gimp\venv` from the console instead of in the GUI (stub-capable, no torch). |
-| `-SetupVenv -Torch` | As above, and install PyTorch and the daemon's runtime libraries (`transformers` and friends) — the ~3 GB part — with the same pins Setup uses. |
+| `-SetupVenv -Torch` | As above, and install PyTorch and the daemon's runtime libraries (`transformers` and friends) — a 2 GB download, 3 GB on disk — with the same pins Setup uses. |
 | `-Accelerator cpu` | With `-Torch`, install the CPU wheels instead of CUDA. |
 
 Nothing here needs administrator rights; every path written is user-scoped.
@@ -153,7 +153,7 @@ plug-in-loading problem, not a setup problem.
 The dialog has three tabs.
 
 > **Already have a working PyTorch + CUDA environment?** Don't press Install — it would build
-> a second one and download another ~2.5 GB of torch. Open **Use an existing Python
+> a second one and download another ~2 GB of torch. Open **Use an existing Python
 > environment** on that same tab instead; see
 > [2b](#2b-using-an-environment-you-already-have).
 
@@ -171,7 +171,8 @@ you already have). The button performs, in order:
 3. **Install PyTorch** from PyTorch's own wheel index — the CUDA 13.0 build here, the CPU or
    ROCm build on machines without an NVIDIA card:
    `uv pip install --python <venv python> --index-url https://download.pytorch.org/whl/cu130 torch==2.13.0 torchvision==0.28.0`.
-   This is the big step: torch and the CUDA runtime are around 3 GB.
+   This is the big step: torch with the CUDA runtime is about 2 GB to download and 3 GB on
+   disk.
 4. **Install the daemon** from the plug-in folder, with the libraries it needs from PyPI
    (`transformers` and a few small ones):
    `uv pip install --python <venv python> "<plug-ins>\sam3_gimp\_daemon[runtime]"`.
@@ -200,9 +201,9 @@ SAM 3 checkpoint.** We ship no weights and cannot ship any.
    terms**. Access is usually immediate but can be queued for review.
 2. Create a **read token** at **<https://huggingface.co/settings/tokens>**.
 3. Paste it into the token box and press **Check token**. This validates the token *and*
-   your access to the gated repo **before** starting a 3.6 GB download — so a permissions
+   your access to the gated repo **before** starting a 3.4 GB download — so a permissions
    problem is a sentence of English, not a failed download an hour later.
-4. Press **Download weights (~3.6 GB)**. Files land in `%LOCALAPPDATA%\sam3-gimp\hf`
+4. Press **Download weights (~3.4 GB)**. Files land in `%LOCALAPPDATA%\sam3-gimp\hf`
    (`HF_HOME` is pinned there so the Doctor tab can show and clear it).
 
 Your token is stored by `huggingface_hub` itself; this plug-in does not keep a copy, and it
@@ -215,13 +216,19 @@ ships (and sits in the gated repo beside the converted files), but it is **not**
 Setup can convert it: pick the `.pt`, press **Convert and use**, and it writes a proper
 checkpoint into `%LOCALAPPDATA%\sam3-gimp\models\sam3-converted` and starts using it.
 
-This route needs **no HuggingFace account, no terms to accept and no 3.6 GB download** — the
+This route needs **no HuggingFace account, no terms to accept and no 3.4 GB download** — the
 converter builds the config itself and takes the tokenizer from the public
 `openai/clip-vit-base-patch32`. It does need the environment installed first, because the
-conversion runs there (it needs torch), and it needs a network connection the first time, for
-that tokenizer and for the converter itself. The converter is the `convert_sam3_to_hf.py`
-script from Hugging Face `transformers` (Apache-2.0); Setup downloads it from a pinned
-commit and checks its SHA-256 before running it.
+conversion runs there (it needs torch), about 7 GB of free memory, 3.4 GB of disk for the
+result, and a network connection the first time, for that tokenizer and for the converter
+itself. The converter is the `convert_sam3_video_to_hf.py` script from Hugging Face
+`transformers` (Apache-2.0). Setup downloads it from a pinned commit, checks its SHA-256, and
+runs it with a few lines added: they map the tensor names of the published `sam3.pt` to the
+ones the script knows, and stop the conversion if any weight is missing.
+
+If Setup says the weights *lack the part of SAM 3 that answers clicks and boxes*, the folder
+was converted by an earlier version of this plug-in, which saved only half of the model.
+Convert the `sam3.pt` again; the new files replace the old ones.
 
 **Already downloaded the weights another way?** Use the second exit at the bottom of the
 tab: point *Use this folder* at the directory containing the checkpoint. It is validated on
@@ -470,7 +477,7 @@ prompt returns a fragment or nothing.
 | `%APPDATA%\GIMP\<version>\plug-ins\sam3_gimp\` | The plug-in itself, including the daemon's source in `_daemon\` |
 | `%LOCALAPPDATA%\sam3-gimp\` | Everything else this project owns |
 | `%LOCALAPPDATA%\sam3-gimp\venv\` | The daemon's virtualenv: Python 3.11, torch, transformers |
-| `%LOCALAPPDATA%\sam3-gimp\hf\` | HuggingFace cache — the ~3.6 GB of weights |
+| `%LOCALAPPDATA%\sam3-gimp\hf\` | HuggingFace cache — the ~3.4 GB of weights |
 | `%LOCALAPPDATA%\sam3-gimp\tools\uv.exe` | The pinned installer binary |
 | `%LOCALAPPDATA%\sam3-gimp\logs\sam3gimpd.log` | Daemon log — **the first place to look** |
 | `%LOCALAPPDATA%\sam3-gimp\logs\install.log` | Transcript of the last install |
@@ -557,7 +564,7 @@ Python stack of every thread — send that block.
 
 ### "Frozen" right after opening the dialog, or "another instance holds the lock"
 
-The first segmentation after the daemon starts loads a 3.6 GB checkpoint and initialises CUDA —
+The first segmentation after the daemon starts loads a 3.4 GB checkpoint and initialises CUDA —
 often a minute. The dialog says **Loading model (first use after start…)** during it, and
 `sam3gimpd.log` records `loading pcs …` / `loaded pcs in N s`. The daemon stays up for 30 idle
 minutes so a working session pays this once.

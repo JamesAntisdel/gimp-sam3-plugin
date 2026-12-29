@@ -201,7 +201,7 @@ and decode round trip, the test suite, and the tools for iterating against a rea
 | Intel Mac | Not supported. PyTorch stopped publishing macOS x86_64 wheels at 2.2, and Setup says so before it starts. |
 | Linux GIMP | The daemon, the canvas and both windows run and are tested on Linux; the plug-in has not yet been run inside GIMP there. |
 | Remote GPU | Run the daemon on the GPU machine and reach it through an SSH tunnel, then enter the tunnel's address and the daemon's token under *Setup ▸ Advanced*. The link itself is plain HTTP, and Setup warns about an address that is not loopback. See [docs/INSTALL.md](docs/INSTALL.md#a-daemon-on-another-machine). |
-| Disk | About 8 GB: 3.6 GB of weights plus a torch virtualenv. |
+| Disk | About 8 GB: 3.4 GB of weights plus a torch virtualenv of 3 to 4.5 GB. |
 | Python | Not needed. `uv` provisions a pinned interpreter under `%LOCALAPPDATA%\sam3-gimp\venv`, or point Setup at an environment you already have — anything from 3.10 up, no upper limit. |
 
 ## Licensing

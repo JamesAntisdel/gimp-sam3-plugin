@@ -813,8 +813,9 @@ def fake_hub(monkeypatch, tmp_path):
     calls = []
     module = types.ModuleType("huggingface_hub")
 
-    def snapshot_download(repo_id, token=None, local_dir=None, revision=None):
-        calls.append({"repo_id": repo_id, "token": token})
+    def snapshot_download(repo_id, token=None, local_dir=None, revision=None,
+                          ignore_patterns=None):
+        calls.append({"repo_id": repo_id, "token": token, "ignore": ignore_patterns})
         return str(tmp_path / "snapshot")
 
     module.snapshot_download = snapshot_download
@@ -832,6 +833,17 @@ def test_a_token_on_the_command_line_still_works_but_is_warned_about(fake_hub, c
     err = capsys.readouterr().err
     assert "warning" in err.lower() and "HF_TOKEN" in err
     assert "hf_visible" not in err
+
+
+def test_the_download_leaves_out_the_original_checkpoint(fake_hub):
+    """sam3.pt is 3.4 GB beside the 3.4 GB of model.safetensors the daemon loads."""
+    from fnmatch import fnmatch
+
+    assert cli.main(["download"]) == 0
+    repo = ["sam3.pt", "pytorch_model.bin", "model.safetensors", "config.json",
+            "processor_config.json", "tokenizer.json", "merges.txt"]
+    fetched = [f for f in repo if not any(fnmatch(f, p) for p in fake_hub[-1]["ignore"] or [])]
+    assert fetched == repo[2:]
 
 
 def test_the_token_can_come_from_standard_input(fake_hub, monkeypatch, capsys):
