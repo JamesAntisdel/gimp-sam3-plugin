@@ -70,7 +70,7 @@ authority on field names and types; mirror it.
   and the connection is closed. A response the client stops reading for 15 s
   is abandoned and the connection closed; nothing else is written on it.
 * **Keep-alive** is supported and expected (`Connection: keep-alive`). The
-  plug-in reuses one `http.client.HTTPConnection` per worker thread. Because the
+  plug-in takes each request's connection from a small shared pool. Because the
   daemon closes idle connections, a client must retry a request **once** on a
   fresh socket when a reused one turns out to be closed.
 * **Every response carries `Content-Length`.** No chunked transfer encoding, in
@@ -327,12 +327,13 @@ Writing rules (daemon side):
 SPAWN:
 6.  Take the spawn lock (see 3.4). Record t0 = time().
 7.  Launch the daemon detached (see §13). Never wait on it, never read its pipes.
-8.  Poll every 100 ms for runtime.json with mtime >= t0 - 1.0 and a parseable body,
-    up to 60 s (a first start imports torch cold).
+8.  Poll every 100 ms for a valid runtime.json other than the one judged unusable
+    above (another pid or token), up to 60 s (a first start imports torch cold).
     If the child exits 0 ("another instance holds the lock", §3.4)  -> keep polling for the
                                                                        holder's runtime.json until
                                                                        the same deadline.
-    On timeout -> surface the last 40 lines of logs/sam3gimpd.log to the user and fail.
+    On timeout -> surface the last 40 lines of logs/sam3gimpd.log, and of
+    logs/sam3gimpd.stdio.log (§13), to the user and fail.
 9.  Go to step 3. Allow at most 2 SPAWN attempts per plug-in invocation.
 ```
 
@@ -345,8 +346,11 @@ only when all of these hold: the lock file names its pid; the process is a
 `sam3gimpd serve` running as this user (checked from its command line);
 it was created no later than the lock file was written; it has held the lock
 for longer than a cold start can take (120 s); and it does not answer `/hello`
-with a valid proof. Anything less and the client waits or gives up instead --
-a pid it cannot prove is its own daemon is never signalled.
+with a valid proof, whichever `runtime.json` it publishes: the client's own, or
+the one named by the process's `--runtime-file` or `SAM3D_RUNTIME_FILE`. The
+launcher therefore always passes `--runtime-file`. Anything less and the client
+waits or gives up instead -- a pid it cannot prove is its own daemon is never
+signalled, nor is one whose `runtime.json` it cannot determine.
 
 ### 3.4 Single instance
 
@@ -1432,7 +1436,8 @@ the same file and must keep landing in the live one.
 
 * Windows: `pythonw.exe` (never `python.exe` — it flashes a console),
   `creationflags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, stdout/stderr
-  redirected to `<base>/logs/sam3gimpd.log`, `close_fds=True`.
+  redirected to `<base>/logs/sam3gimpd.stdio.log` (the previous run's is kept
+  as `.1`), `close_fds=True`.
 * POSIX: `start_new_session=True`, same redirection.
 * The child must outlive the plug-in process that spawned it. The launcher never
   calls `wait()`.
@@ -1443,7 +1448,11 @@ the same file and must keep landing in the live one.
 **Environment** the launcher sets for the child: `HF_HOME=<base>/hf`,
 `HF_HUB_DISABLE_PROGRESS_BARS=1`, `HF_HUB_DISABLE_TELEMETRY=1`,
 `PYTHONUNBUFFERED=1`, and `SAM3_GIMP_HOME=<base>` — see
-`sam3gimpd.paths.daemon_environ()`.
+`sam3gimpd.paths.daemon_environ()`. Every path in it is absolute, because the
+child's working directory is `<base>`. `PYTHONHOME` is never passed on, and
+`PYTHONPATH` only to a command a developer chose (`SAM3D_COMMAND`, for one) or
+to the interpreter the launcher itself runs in: some GIMP builds set both for
+the Python they bundle, and another version cannot start with them.
 
 ---
 

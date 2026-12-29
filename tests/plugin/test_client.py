@@ -1519,6 +1519,41 @@ def test_cancel_suppresses_a_pending_call():
         d.shutdown()
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_cancel_suppresses_a_callback_already_queued(fails):
+    """The call has finished, but the main loop has not run its callback yet:
+    a dialog that closes now must not hear of it any more."""
+    d = C.Dispatcher(marshal="direct")
+    main_loop, heard = [], []
+    d.marshal = lambda callback, *args: main_loop.append(lambda: callback(*args))
+    try:
+        def work():
+            if fails:
+                raise C.DaemonUnavailable("nope")
+
+        dropped, kept = [d.submit(work, on_done=heard.append, on_error=heard.append)
+                         for _ in range(2)]
+        assert dropped.wait(5.0) and kept.wait(5.0)
+        dropped.cancel()
+        d.shutdown()        # waits for the worker, so both are queued by now
+        assert len(main_loop) == 2
+        for run in main_loop:
+            run()
+        assert len(heard) == 1
+    finally:
+        d.shutdown()
+
+
+def test_a_callback_that_raises_does_not_stop_the_worker(capsys):
+    d = C.Dispatcher(marshal="direct")
+    try:
+        d.submit(lambda: 1, on_done=lambda value: value / 0)
+        assert d.submit(lambda: 2).result(5.0) == 2
+        assert "ZeroDivisionError" in capsys.readouterr().err
+    finally:
+        d.shutdown()
+
+
 def test_marshal_glib_requires_gi():
     """``marshal='glib'`` is explicit about its dependency; ``'auto'`` never is."""
     d = C.Dispatcher(marshal="glib")
@@ -2080,6 +2115,15 @@ def test_a_bbox_a_pixel_or_two_past_the_image_is_tolerated():
     assert len(result) == 1
 
 
+@pytest.mark.parametrize("score", [float("nan"), float("inf"), 10 ** 400])
+def test_a_score_that_is_not_a_finite_number_is_refused(score):
+    """NaN compares false with everything: no score filter could hide it."""
+    inst = {"instance_id": 0, "score": score, "label": "", "bbox": [0, 0, 1, 1],
+            "mask_width": 1, "mask_height": 1, "blob_offset": 0, "blob_length": 1}
+    with pytest.raises(C.ProtocolError):
+        C.parse_result_frame(_frame([inst], [b"\x80"]))
+
+
 def test_too_many_instances_or_too_big_a_header_are_refused():
     many = [{"instance_id": i, "score": 0.5, "label": "", "bbox": [0, 0, 1, 1],
              "mask_width": 1, "mask_height": 1, "blob_offset": i, "blob_length": 1}
@@ -2268,6 +2312,13 @@ def test_ipv6_host_header_is_bracketed():
 # =========================================================================== #
 # the token stays out of messages
 # =========================================================================== #
+@pytest.mark.parametrize("token", ["s3cr3t\r\nX-Extra: 1", "s3cr3t\u2026", "s3cr3t\x00"])
+def test_a_token_that_cannot_be_sent_is_refused_without_quoting_it(token):
+    with pytest.raises(ValueError) as exc:
+        C.Sam3Client("127.0.0.1", 1, token)
+    assert "s3cr3t" not in str(exc.value)
+
+
 def test_an_echoed_token_is_not_repeated_in_errors():
     token = "s3cr3t-" + "x" * 36
 

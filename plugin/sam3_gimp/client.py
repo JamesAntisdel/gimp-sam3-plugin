@@ -66,6 +66,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import http.client
+import io
 import ipaddress
 import json
 import math
@@ -77,6 +78,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -138,6 +140,7 @@ __all__ = [
     "place_instance",
     "default_runtime_file",
     "read_runtime_json",
+    "valid_token",
     # client / threading
     "Sam3Client",
     "Dispatcher",
@@ -1033,6 +1036,8 @@ def parse_result_frame(body: bytes) -> Result:
             score = float(raw.get("score", 0.0))
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
             raise ProtocolError("malformed instance entry: %s" % (exc,))
+        if not math.isfinite(score):    # json accepts NaN; nothing compares with it
+            raise ProtocolError("instance %d has a score of %r" % (instance_id, score))
         # A 32-bit non-negative id that is unique in the frame: the UI keys
         # its instance list on it.
         if not 0 <= instance_id <= 2 ** 31 - 1:
@@ -1092,7 +1097,7 @@ def parse_result_frame(body: bytes) -> Result:
         raise ProtocolError("result header 'prompt' must be an object")
     try:
         elapsed_ms = float(header.get("elapsed_ms", 0.0) or 0.0)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ProtocolError("result header 'elapsed_ms' is not a number: %s" % (exc,))
 
     return Result(
@@ -1252,12 +1257,22 @@ def _spelled_path(first: str, *rest: str) -> str:
     return str(path.joinpath(*rest))
 
 
+def valid_token(token: str) -> bool:
+    """Can ``token`` be sent in an ``Authorization`` header?
+
+    Checked before it gets there: ``http.client`` refuses a value it cannot
+    send with an error that quotes it, and errors end up in logs and dialogs.
+    """
+    return token.isascii() and token.isprintable()
+
+
 def read_runtime_json(path: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Read and *validate* ``runtime.json``; ``None`` means "treat as stale".
 
     Missing, empty, unparseable, not-an-object or missing any of the five
-    required fields all collapse to ``None`` (``API.md`` §3.3 step 1).  Unknown
-    keys are preserved and ignored, as the contract requires.
+    required fields all collapse to ``None`` (``API.md`` §3.3 step 1), as does
+    a token no request could carry.  Unknown keys are preserved and ignored,
+    as the contract requires.
     """
     target = path or default_runtime_file()
     try:
@@ -1284,7 +1299,7 @@ def read_runtime_json(path: Optional[str] = None) -> Optional[Dict[str, Any]]:
         info["version"] = str(info["version"])
     except (TypeError, ValueError, OverflowError):
         return None
-    if not (0 < info["port"] < 65536) or not info["token"]:
+    if not (0 < info["port"] < 65536) or not info["token"] or not valid_token(info["token"]):
         return None
     return info
 
@@ -1335,8 +1350,9 @@ class Call:
 
     Cheaper and more predictable than ``concurrent.futures``: cancellation is
     best-effort (a call that has not started never runs; a call in flight keeps
-    running but its callbacks are suppressed), which is exactly the semantic a
-    dialog that is being closed needs.
+    running but its callbacks are suppressed, one already queued on the main
+    loop included), which is exactly the semantic a dialog that is being
+    closed needs.
     """
 
     __slots__ = ("_fn", "_on_done", "_on_error", "_dispatcher", "_event",
@@ -1411,21 +1427,25 @@ class Call:
         except BaseException as exc:  # noqa: BLE001 -- reported to on_error
             with self._lock:
                 self._error = exc
-                if self._state != Call.CANCELLED:
-                    self._state = Call.ERROR
-                cb = self._on_error
-            self._event.set()
-            if cb is not None and self.state != Call.CANCELLED:
-                self._dispatcher.marshal(cb, exc)
-            return
-        with self._lock:
-            self._result = value
-            if self._state != Call.CANCELLED:
+                self._state = Call.ERROR
+        else:
+            with self._lock:
+                self._result = value
                 self._state = Call.DONE
-            cb = self._on_done
         self._event.set()
-        if cb is not None and self.state != Call.CANCELLED:
-            self._dispatcher.marshal(cb, value)
+        if self._on_done is not None or self._on_error is not None:
+            self._dispatcher.marshal(self._deliver)
+
+    def _deliver(self) -> None:
+        """Hand the outcome to its callback, on the UI thread.  The callback is
+        looked up only now: :meth:`cancel` may have dropped it since the call
+        finished."""
+        with self._lock:
+            failed = self._state == Call.ERROR
+            callback = self._on_error if failed else self._on_done
+            outcome = self._error if failed else self._result
+        if callback is not None:
+            callback(outcome)
 
 
 class Dispatcher:
@@ -1525,7 +1545,10 @@ class Dispatcher:
                     continue
             if item is None:
                 return
-            item._run()
+            try:
+                item._run()
+            except Exception:  # noqa: BLE001 -- a callback's; the calls behind it still run
+                traceback.print_exc()
 
     def shutdown(self, wait: bool = True, timeout: float = 5.0) -> None:
         """Stop the pool.  Pending (unstarted) calls are dropped."""
@@ -1593,9 +1616,35 @@ def _settimeout_until(sock: Any, deadline: float) -> None:
         sock.settimeout(left)
 
 
+class _DeadlineReader(io.RawIOBase):
+    """What a response reads ``conn``'s socket through: every ``recv`` gets only
+    what is left of ``conn.deadline``.
+
+    ``http.client`` reads the status line and the headers itself, with as many
+    ``recv`` calls as the peer makes of them, so a timeout per ``recv`` would
+    not bound them.
+    """
+
+    def __init__(self, conn: "_Connection", raw: Any) -> None:
+        self._conn = conn
+        self._raw = raw
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> Optional[int]:
+        _settimeout_until(self._conn.last_sock, self._conn.deadline)
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        self._raw.close()
+        io.RawIOBase.close(self)
+
+
 class _Connection(http.client.HTTPConnection):
     """An ``HTTPConnection`` that remembers the socket it connected, and
-    whether the daemon has proved its identity on it.
+    whether the daemon has proved its identity on it, and that reads its
+    responses against one monotonic ``deadline``.
 
     ``http.client`` hands the socket to the response (and forgets it) when
     the server says ``Connection: close``; :meth:`Sam3Client.close` still has
@@ -1609,6 +1658,7 @@ class _Connection(http.client.HTTPConnection):
     last_sock: Any = None
     #: The peer of the current socket answered ``/hello`` with a valid proof.
     proven = False
+    deadline = 0.0
 
     def connect(self) -> None:
         self.proven = False
@@ -1617,6 +1667,12 @@ class _Connection(http.client.HTTPConnection):
         except socket.timeout as exc:
             raise _ConnectTimeoutError("connect timed out") from exc
         self.last_sock = self.sock
+
+    def response_class(self, sock: Any, *args: Any, **kwargs: Any) -> http.client.HTTPResponse:
+        """What ``getresponse()`` builds the response with."""
+        resp = http.client.HTTPResponse(sock, *args, **kwargs)
+        resp.fp = io.BufferedReader(_DeadlineReader(self, resp.fp.detach()))
+        return resp
 
 
 def _connect_host(host: Optional[str]) -> str:
@@ -1680,6 +1736,8 @@ class Sam3Client:
         self.host = _connect_host(host)
         self.port = int(port)
         self.token = str(token)
+        if not valid_token(self.token):
+            raise ValueError("the token has a line break or another character that cannot be sent")
         #: ``runtime.json``'s ``proof_key``.  When set, :meth:`hello` requires
         #: the identity proof; without it (a remote daemon, known only by URL
         #: and token) the nonce proof is what is checked.
@@ -1955,12 +2013,11 @@ class Sam3Client:
         headers["Content-Length"] = str(len(body) if body is not None else 0)
         _settimeout_until(conn.sock, deadline)
         conn.request(method, path, body=body, headers=headers)
-        sock = conn.last_sock
-        _settimeout_until(sock, deadline)
+        conn.deadline = deadline
         resp = conn.getresponse()
         done = False
         try:
-            data = self._read_body(resp, max_bytes, method, path, sock, deadline, stall)
+            data = self._read_body(resp, max_bytes, method, path, conn, stall)
             done = not resp.will_close
             return resp.status, {k.lower(): v for k, v in resp.getheaders()}, data
         finally:
@@ -1985,8 +2042,8 @@ class Sam3Client:
 
     @staticmethod
     def _read_body(resp: http.client.HTTPResponse, max_bytes: int, method: str, path: str,
-                   sock: Any, deadline: float, stall: Optional[float] = None) -> bytes:
-        """The response body, by ``deadline``.
+                   conn: _Connection, stall: Optional[float] = None) -> bytes:
+        """The response body, by ``conn.deadline``.
 
         With ``stall`` the deadline moves as bytes arrive instead: the body may
         take that many seconds plus its size at :data:`MIN_RESULT_RATE`, and no
@@ -2005,15 +2062,15 @@ class Sam3Client:
             raise ProtocolError("%s %s: %s" % (method, path, problem))
         if not length:
             return b""
-        # One recv at a time, each given only what is left of the deadline.
+        # One recv at a time, so that the deadline can move between them.
         # A body cut short ends the loop with what arrived, as read(length) does.
         chunks: List[bytes] = []
         left = length
         began = time.monotonic()
         while left > 0:
             if stall is not None:
-                deadline = stall + min(time.monotonic(), began + (length - left) / MIN_RESULT_RATE)
-            _settimeout_until(sock, deadline)
+                conn.deadline = stall + min(time.monotonic(),
+                                            began + (length - left) / MIN_RESULT_RATE)
             chunk = resp.read1(min(left, 1 << 16))
             if not chunk:
                 break

@@ -104,7 +104,8 @@ DEFAULT_OUTPUT_MODE = "selection-replace"
 DEFAULT_MASK_THRESHOLD = 128
 
 #: Default client-side score filter.  The daemon is always asked for everything
-#: above 0.1 so that moving this filter costs no round trip.
+#: above :data:`DAEMON_SCORE_THRESHOLD` so that moving this filter costs no
+#: round trip.
 #:
 #: 0.30, matching ``ui/main_dialog``.  This was 0.5, which silently discarded
 #: most of what PCS returns: SAM 3 routinely describes one object as several

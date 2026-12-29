@@ -373,6 +373,59 @@ def test_daemon_environ_respects_a_user_hf_home(sam3_home, monkeypatch):
     assert L.daemon_environ()["HF_HOME"] == "/somewhere/else"
 
 
+@pytest.mark.parametrize("command", [None, "python3 -m sam3gimpd"])
+def test_the_daemon_does_not_inherit_gimps_python(sam3_home, monkeypatch, command):
+    """GIMP may export PYTHONHOME and PYTHONPATH for the Python it bundles; the
+    daemon's is another.  A developer's SAM3D_COMMAND may need its PYTHONPATH."""
+    monkeypatch.setenv("PYTHONHOME", "/gimp/python")
+    monkeypatch.setenv("PYTHONPATH", "/gimp/python/lib")
+    if command is None:
+        monkeypatch.delenv(L.ENV_COMMAND, raising=False)
+    else:
+        monkeypatch.setenv(L.ENV_COMMAND, command)
+    env = L.daemon_environ()
+    assert "PYTHONHOME" not in env
+    assert env.get("PYTHONPATH") == (None if command is None else "/gimp/python/lib")
+    assert os.environ["PYTHONHOME"] == "/gimp/python", "this process's own is left alone"
+
+
+@pytest.mark.parametrize("ours,command,kept", [
+    (False, None, False),               # the managed environment, from inside GIMP
+    (False, ["/bin/true"], True),       # a developer's command
+    (True, None, True),                 # this very interpreter, where sam3gimpd is importable
+])
+def test_pythonpath_reaches_only_a_daemon_that_needs_it(sam3_home, tmp_path, monkeypatch, ours,
+                                                        command, kept):
+    monkeypatch.setenv("PYTHONPATH", "/some/tree")
+    monkeypatch.delenv(L.ENV_COMMAND, raising=False)
+    python = sys.executable if ours else str(tmp_path / "venv" / "bin" / "python")
+    monkeypatch.setattr(L, "_python_for_spawn", lambda: python)
+    seen = []
+    monkeypatch.setattr(L, "spawn_daemon", lambda argv, env=None, **k: seen.append(env) or 1)
+    monkeypatch.setattr(L, "_wait_for_runtime", lambda *a, **k: False)
+    with pytest.raises(L.DaemonStartTimeout):
+        L.find_or_spawn(command=command, timeout=0.1)
+    assert ("PYTHONPATH" in seen[0]) is kept
+
+
+def test_relative_locations_are_absolute_for_the_daemon(tmp_path, monkeypatch):
+    """It runs in another directory, where they would name other places."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(L.ENV_HOME, "portable")
+    monkeypatch.setenv(L.ENV_RUNTIME_FILE, os.path.join("run", "rt.json"))
+    monkeypatch.delenv(L.ENV_COMMAND, raising=False)
+    monkeypatch.delenv("HF_HOME", raising=False)
+    here = Path.cwd()
+    env = L.daemon_environ()
+    assert env[L.ENV_HOME] == str(here / "portable")
+    assert env[L.ENV_RUNTIME_FILE] == str(here / "run" / "rt.json")
+    assert env["HF_HOME"] == str(here / "portable" / "hf")
+    python = Path(L.venv_python())
+    python.parent.mkdir(parents=True)
+    python.touch()
+    assert L.build_command()[0] == str(here / python)
+
+
 def test_describe_is_flat_strings(sam3_home):
     d = L.describe()
     assert set(d) >= {"base", "runtime_file", "server_log", "venv_pythonw"}
@@ -603,6 +656,27 @@ def test_stale_runtime_file_with_a_dead_pid_is_deleted(sam3_home, monkeypatch, a
     assert not os.path.exists(L.runtime_file()), "a stale handshake file must be removed"
 
 
+def _runtime_info(pid=1, token="t" * 43, port=1):
+    return {"port": port, "token": token, "pid": pid, "version": "0", "started_at": 1.0}
+
+
+def test_a_new_runtime_file_is_told_by_its_contents(sam3_home):
+    """Not by its age: FAT rounds mtimes down to 2 s, and the clock may be set
+    back while the daemon starts."""
+    path = Path(L.runtime_file())
+    judged = _runtime_info(token="a" * 43)
+    path.write_text(json.dumps(judged))
+
+    def appeared(before):
+        return L._wait_for_runtime(str(path), before, 0.05, 0.01, lambda k, m: None)
+
+    assert appeared(judged) is False, "the file found unusable is still there"
+    path.write_text(json.dumps(_runtime_info(token="b" * 43)))
+    os.utime(str(path), (1000.0, 1000.0))
+    assert appeared(judged) is True
+    assert appeared(None) is True
+
+
 def test_unreachable_port_is_treated_as_stale(sam3_home, monkeypatch, auth_token, free_port):
     """Step 3: the pid may be alive (ours is) yet nothing answers /hello."""
     Path(L.runtime_file()).write_text(json.dumps({
@@ -805,6 +879,22 @@ def test_daemon_exits_when_its_parent_pid_disappears(sam3_home, fake_daemon_scri
 
 @pytest.mark.needs_daemon
 @pytest.mark.slow
+def test_a_daemon_starts_with_a_relative_home_and_gimps_pythonhome(
+        tmp_path, fake_daemon_script, monkeypatch):
+    """Both sides find the same runtime.json, and the interpreter comes up."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(L.ENV_HOME, "portable")
+    monkeypatch.setenv("PYTHONHOME", str(tmp_path / "no-python-here"))
+    result = L.find_or_spawn(command=_spawn_argv(fake_daemon_script), timeout=20.0)
+    try:
+        assert (tmp_path / "portable" / "runtime.json").exists()
+        assert not (tmp_path / "portable" / "portable").exists()
+        recorded = json.loads(fake_daemon_script.argv_file.read_text(encoding="utf-8"))
+        assert recorded["opts"]["runtime_file"] == str(Path.cwd() / "portable" / "runtime.json")
+    finally:
+        _reap(result)
+
+
 def test_spawn_recovers_from_a_stale_runtime_file(sam3_home, fake_daemon_script, auth_token):
     """The normal post-crash state: a runtime.json whose pid is long gone."""
     Path(L.runtime_file()).write_text(json.dumps({
@@ -1188,7 +1278,7 @@ class TestZombieLockHolder:
         default_text = json.dumps({"port": 1, "token": auth_token, "pid": 999999999,
                                    "version": "0", "started_at": time.time()})
         Path(L.runtime_file()).write_text(default_text)
-        with _pseudo_daemon() as proc:
+        with _pseudo_daemon("--runtime-file", str(custom), "--no-stderr-log") as proc:
             _claim_lock(proc.pid)
             custom.write_text(json.dumps({"port": 1, "token": auth_token, "pid": proc.pid,
                                           "version": "0", "started_at": time.time()}))
@@ -1196,6 +1286,50 @@ class TestZombieLockHolder:
                                              runtime_path=str(custom), min_lock_age=0)
         assert not custom.exists()
         assert Path(L.runtime_file()).read_text(encoding="utf-8") == default_text
+
+    @pytest.mark.parametrize("told", ["option", "option=", "environment"])
+    def test_a_daemon_serving_through_another_runtime_file_is_left_alone(
+            self, sam3_home, tmp_path, monkeypatch, told):
+        """Started by hand for another client: the lock is ours too, but its
+        runtime.json is not where this launcher looks."""
+        if told == "environment" and not os.path.isdir("/proc/self"):
+            pytest.skip("reads /proc")
+        custom = tmp_path / "with spaces" / "rt.json"
+        custom.parent.mkdir()
+        args = {"option": ["--runtime-file", str(custom)],
+                "option=": ["--runtime-file=" + str(custom)],
+                "environment": []}[told]
+        if told == "environment":
+            monkeypatch.setenv(L.ENV_RUNTIME_FILE, str(custom))
+        d = T.FakeDaemon()
+        try:
+            with _pseudo_daemon(*args, module="sam3gimpd") as proc:
+                monkeypatch.delenv(L.ENV_RUNTIME_FILE, raising=False)
+                _claim_lock(proc.pid)
+                custom.write_text(json.dumps(d.runtime_info(pid=proc.pid)))
+                notes = []
+                assert L.terminate_zombie_daemon(proc.pid, lambda k, m: notes.append(m),
+                                                 min_lock_age=0) is False
+                assert proc.poll() is None, "a daemon that serves was ended"
+            assert any("answers /hello" in m for m in notes), notes
+        finally:
+            d.close()
+
+    def test_a_daemon_whose_runtime_file_is_unknown_is_left_alone(self, sam3_home, monkeypatch):
+        """Started by hand where another process's environment cannot be read."""
+        def no_environ(path, *args, **kwargs):
+            if str(path).endswith("environ"):
+                raise OSError("not here")
+            return open(path, *args, **kwargs)
+
+        monkeypatch.setattr(L, "open", no_environ, raising=False)
+        with _pseudo_daemon(module="sam3gimpd") as proc:
+            _claim_lock(proc.pid)
+            notes = []
+            assert L.terminate_zombie_daemon(proc.pid, lambda k, m: notes.append(m),
+                                             min_lock_age=0) is False
+            assert proc.poll() is None
+        assert any("cannot be told" in m for m in notes), notes
 
     def test_a_young_lock_holder_is_left_alone(self, sam3_home):
         """It takes the lock *before* importing torch: it may simply be starting."""
@@ -1253,10 +1387,13 @@ class TestZombieLockHolder:
 # helpers for the lock tests: processes this test owns
 # --------------------------------------------------------------------------- #
 @contextlib.contextmanager
-def _pseudo_daemon():
-    """A child whose command line is a launcher-spawned ``... serve --no-stderr-log``."""
+def _pseudo_daemon(*args, module=None):
+    """A child whose command line is a daemon's: ``serve`` and ``args``, by
+    default those this launcher adds.  ``module`` stands in for ``-m sam3gimpd``."""
+    if not args and module is None:
+        args = ("--runtime-file", L.runtime_file(), "--no-stderr-log")
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
-                             "serve", "--no-stderr-log"])
+                             *(["-m", module] if module else []), "serve", *args])
     try:
         # Just after the exec its command line can still read as empty.
         deadline = time.time() + 5.0
@@ -1388,6 +1525,21 @@ def test_remote_and_idle_settings_round_trip(sam3_home):
     assert L.configured_remote() is None and L.configured_idle_ttl() is None
     with pytest.raises(ValueError):
         L.set_configured_remote("https://nope:1", "t")
+
+
+def test_a_token_that_cannot_be_sent_is_refused_without_quoting_it(sam3_home):
+    token = "first-half\nsecond-half"
+    with pytest.raises(ValueError) as exc:
+        L.set_configured_remote("http://gpu-box:41573", token)
+    assert "half" not in str(exc.value)
+    assert L.configured_remote() is None
+    # settings.json can hold one all the same: edited by hand, or older.
+    Path(L.base_dir(), "settings.json").write_text(json.dumps(
+        {"remote_url": "http://gpu-box:41573", "remote_token": token}), encoding="utf-8")
+    assert L.configured_remote() == ("gpu-box", 41573, token)
+    with pytest.raises(L.SpawnError) as exc:
+        L.find_or_spawn(spawn=False)
+    assert "gpu-box:41573" in str(exc.value) and "half" not in str(exc.value)
 
 
 def test_a_configured_remote_daemon_is_used_instead_of_spawning(sam3_home, monkeypatch):
@@ -1548,6 +1700,19 @@ class TestWindowsPidSemantics:
 ])
 def test_is_daemon_argv(argv, ok):
     assert L._is_daemon_argv(argv) is ok
+
+
+@pytest.mark.parametrize("command,path", [
+    ("sam3gimpd serve --port 0", None),
+    ("sam3gimpd serve --runtime-file /a/rt.json --no-stderr-log", "/a/rt.json"),
+    ("sam3gimpd serve --runtime-file=/a/rt.json --stub", "/a/rt.json"),
+    ("sam3gimpd serve --runtime /a/rt.json", "/a/rt.json"),      # argparse takes a prefix
+    # ps prints arguments separated by spaces, whatever is in them
+    ("sam3gimpd serve --runtime-file /Users/j/Library/Application Support/rt.json --stub",
+     "/Users/j/Library/Application Support/rt.json"),
+])
+def test_runtime_file_option(command, path):
+    assert L._runtime_file_option(command.split()) == path
 
 
 @pytest.mark.parametrize("text,seconds", [

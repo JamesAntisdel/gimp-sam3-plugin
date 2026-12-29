@@ -641,7 +641,9 @@ _GOOD_RUNTIME = {"port": 5, "token": "t" * 43, "pid": 1, "version": "v", "starte
     b'{"port": 5, "token": "t", "pid": -Infinity, "version": "v", "started_at": 1}',
     b"[" * 200000 + b"]" * 200000,
     b'{"a": ' * 100000 + b"1" + b"}" * 100000,
-], ids=["utf16", "not-utf8", "port-1e999", "pid-inf", "pid-minus-inf", "deep-list", "deep-dict"])
+    json.dumps(dict(_GOOD_RUNTIME, token="two\nlines")).encode("utf-8"),
+], ids=["utf16", "not-utf8", "port-1e999", "pid-inf", "pid-minus-inf", "deep-list", "deep-dict",
+        "token-two-lines"])
 def test_a_corrupt_runtime_file_reads_as_stale(sam3_home, raw, monkeypatch):
     L.ensure_layout()
     Path(L.runtime_file()).write_bytes(raw)
@@ -736,13 +738,14 @@ def _frame(header_over=None, instances=None, blob=b"\x80" * 16, raw_header=None)
     _frame({"prompt": [1, 2, 3]}),
     _frame({"elapsed_ms": {"ms": 1}}),
     _frame({"elapsed_ms": "soon"}),
+    _frame({"elapsed_ms": 10 ** 400}),
     _frame(instances=[_instance(instance_id=-1)]),
     _frame(instances=[_instance(instance_id=2 ** 31)]),
     _frame(instances=[_instance(), _instance(blob_offset=16)], blob=b"\x80" * 32),
 ], ids=["bbox-inf", "image-width-inf", "mask-width-inf", "instance-id-inf",
         "blob-offset-minus-inf", "blob-length-inf", "deep-list-header", "deep-dict-header",
-        "prompt-str", "prompt-list", "elapsed-dict", "elapsed-str", "instance-id-negative",
-        "instance-id-2-31", "instance-id-duplicate"])
+        "prompt-str", "prompt-list", "elapsed-dict", "elapsed-str", "elapsed-huge",
+        "instance-id-negative", "instance-id-2-31", "instance-id-duplicate"])
 def test_a_hostile_result_frame_is_a_protocol_error(frame):
     with pytest.raises(C.ProtocolError):
         C.parse_result_frame(frame)
@@ -849,6 +852,28 @@ def test_a_peer_that_drips_its_answer_is_bounded_by_the_timeout():
         elapsed = time.monotonic() - start
         c.close()
     assert elapsed < 2.5, "a 1 s exchange took %.1f s" % elapsed
+
+
+def test_a_peer_that_drips_its_headers_is_bounded_by_the_timeout():
+    """http.client reads those itself, with one recv after another."""
+    def drip_headers(conn):
+        try:
+            _read_head(conn)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nX-Pad: ")
+            for _ in range(100):
+                conn.sendall(b"x")
+                time.sleep(0.1)
+        except OSError:
+            pass
+
+    with _raw_listener(drip_headers) as (port, _accepted):
+        c = C.Sam3Client("127.0.0.1", port, "t" * 43)
+        start = time.monotonic()
+        with pytest.raises(C.RequestTimeout):
+            c.hello(timeout=0.6)
+        elapsed = time.monotonic() - start
+        c.close()
+    assert elapsed < 2.5, "a 0.6 s exchange took %.1f s" % elapsed
 
 
 def test_a_launcher_probe_of_a_dripping_peer_keeps_its_budget(sam3_home):
