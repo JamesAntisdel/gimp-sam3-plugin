@@ -697,6 +697,24 @@ def ensure_layout() -> Dict[str, str]:
     return layout
 
 
+def _drop_appimage_libraries(env: Dict[str, str]) -> None:
+    """Take the libraries of GIMP's own AppImage out of a child's environment.
+
+    The AppImage preloads them and puts them first on the search path, which
+    any program started from the plug-in inherits.  They need the C library
+    they are bundled with, so on an older system no such program starts.
+    Entries from elsewhere are the user's and stay.
+    """
+    appdir = env.get("APPDIR")
+    if not appdir:
+        return
+    inside = appdir.rstrip("/") + "/"
+    for name in ("LD_PRELOAD", "LD_LIBRARY_PATH"):
+        kept = [p for p in env.pop(name, "").split(":") if p and not (p + "/").startswith(inside)]
+        if kept:
+            env[name] = ":".join(kept)
+
+
 def daemon_environ(base: Optional[Dict[str, str]] = None,
                    keep_pythonpath: Optional[bool] = None) -> Dict[str, str]:
     """Environment for the detached child (``API.md`` §13).
@@ -718,6 +736,7 @@ def daemon_environ(base: Optional[Dict[str, str]] = None,
     env.pop("PYTHONHOME", None)
     if not keep_pythonpath:
         env.pop("PYTHONPATH", None)
+    _drop_appimage_libraries(env)
     env.setdefault("HF_HOME", _absolute(hf_home()))
     env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")

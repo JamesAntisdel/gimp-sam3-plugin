@@ -1792,6 +1792,24 @@ def _child_cwd() -> str:
         return _home()
 
 
+def _drop_appimage_libraries(env: Dict[str, str]) -> None:
+    """Take the libraries of GIMP's own AppImage out of a child's environment.
+
+    The AppImage preloads them and puts them first on the search path, which
+    any program started from the plug-in inherits.  They need the C library
+    they are bundled with, so on an older system no such program starts.
+    Entries from elsewhere are the user's and stay.
+    """
+    appdir = env.get("APPDIR")
+    if not appdir:
+        return
+    inside = appdir.rstrip("/") + "/"
+    for name in ("LD_PRELOAD", "LD_LIBRARY_PATH"):
+        kept = [p for p in env.pop(name, "").split(":") if p and not (p + "/").startswith(inside)]
+        if kept:
+            env[name] = ":".join(kept)
+
+
 def _child_environ(env: Optional[Dict[str, Optional[str]]] = None) -> Dict[str, str]:
     """The environment a child gets: this process's, without
     :data:`_INDEX_OVERRIDE_VARS`, with pip reading no configuration file and
@@ -1807,6 +1825,7 @@ def _child_environ(env: Optional[Dict[str, Optional[str]]] = None) -> Dict[str, 
     # The daemon does not get it either, so a package found only there must
     # not count as installed.
     full.pop("PYTHONPATH", None)
+    _drop_appimage_libraries(full)
     # uv's cache and the Python it downloads stay in the base directory, so
     # deleting that removes everything.
     full["UV_CACHE_DIR"] = os.path.join(cache_dir(), "uv")

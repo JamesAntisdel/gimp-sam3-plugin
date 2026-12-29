@@ -1454,7 +1454,9 @@ its spawn banner, keeps writing to the live one.
 child's working directory is `<base>`. `PYTHONHOME` is never passed on, and
 `PYTHONPATH` only to a command a developer chose (`SAM3D_COMMAND`, for one) or
 to the interpreter the launcher itself runs in: some GIMP builds set both for
-the Python they bundle, and another version cannot start with them.
+the Python they bundle, and another version cannot start with them. Nor are the
+`LD_PRELOAD` and `LD_LIBRARY_PATH` entries that GIMP's AppImage adds for the
+libraries inside it.
 
 ---
 
